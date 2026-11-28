@@ -20,6 +20,8 @@ static double Deadline, PhaseDeadline;
 static pid_t RootPID;
 static BOOL LaunchRequested;
 static AXUIElementRef InputApp, InputWindow, InputPrompt;
+static NSMutableDictionary *UIDiagnostics;
+static AXUIElementRef InitialMainWindow;
 
 static NSNumber *B(BOOL value) { return value ? @YES : @NO; }
 static double Now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -157,8 +159,151 @@ static NSArray *WalkExcluding(AXUIElementRef element, AXUIElementRef excluded) {
     return result;
 }
 static NSArray *Walk(AXUIElementRef element) { return WalkExcluding(element, NULL); }
+static NSString *AXStatus(AXError error) {
+    switch (error) {
+        case kAXErrorSuccess: return @"OBSERVED";
+        case kAXErrorNoValue: return @"NO_VALUE";
+        case kAXErrorAttributeUnsupported: return @"UNSUPPORTED";
+        case kAXErrorAPIDisabled: return @"API_DISABLED";
+        case kAXErrorCannotComplete: return @"CANNOT_COMPLETE";
+        default: return @"OTHER_AX_ERROR";
+    }
+}
+static BOOL AXOwned(AXUIElementRef element) {
+    pid_t pid = 0;
+    return element && CFGetTypeID(element) == AXUIElementGetTypeID() &&
+           AXUIElementGetPid(element, &pid) == kAXErrorSuccess && pid > 1 &&
+           Same(Owned[@(pid)], Process(pid));
+}
+static NSArray *WindowSnapshot(AXUIElementRef appAX) {
+    RequireAXOwner(appAX); AXUIElementSetMessagingTimeout(appAX, 0.2f);
+    CFIndex count = 0;
+    AXError error = AXUIElementGetAttributeValueCount(appAX, kAXWindowsAttribute, &count);
+    UIDiagnostics[@"axWindowStatus"] = AXStatus(error);
+    UIDiagnostics[@"axWindowCount"] = NSNull.null;
+    if (error != kAXErrorSuccess) return @[];
+    if (count < 0 || count > 32) { UIDiagnostics[@"axWindowStatus"] = @"LIMIT"; return @[]; }
+    UIDiagnostics[@"axWindowCount"] = @(count);
+    if (!count) { UIDiagnostics[@"axWindowStatus"] = @"EMPTY"; return @[]; }
+    CFArrayRef windows = NULL;
+    error = AXUIElementCopyAttributeValues(appAX, kAXWindowsAttribute, 0, count, &windows);
+    UIDiagnostics[@"axWindowStatus"] = AXStatus(error);
+    if (error != kAXErrorSuccess || !windows) return @[];
+    return CFBridgingRelease(windows);
+}
+static BOOL DevToolsTitle(NSString *title) {
+    return [title isEqualToString:@"DevTools"] || [title hasPrefix:@"DevTools - "];
+}
+static void WindowServerDiagnostics(void) {
+    // Window metadata only, never capture pixels or read any window-name field.
+    UIDiagnostics[@"windowServerStatus"] = @"UNAVAILABLE";
+    UIDiagnostics[@"ownedWindowServerCount"] = NSNull.null;
+    UIDiagnostics[@"ownedOnscreenNormalWindowCount"] = NSNull.null;
+    if (![Report[@"screenCaptureAccess"] boolValue]) {
+        UIDiagnostics[@"windowServerStatus"] = @"NOT_OBSERVED_WITHOUT_CAPTURE_PERMISSION";
+        return; // Optional diagnostic only; not a requirement for the AX path.
+    }
+    CFArrayRef result = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+    if (!result) return;
+    NSArray *rows = CFBridgingRelease(result);
+    if (rows.count > 4096) { UIDiagnostics[@"windowServerStatus"] = @"LIMIT"; return; }
+    NSUInteger total = 0, visible = 0;
+    for (NSDictionary *entry in rows) {
+        Check(); NSNumber *pid = entry[(__bridge id)kCGWindowOwnerPID];
+        if (![pid isKindOfClass:NSNumber.class] || !Same(Owned[pid], Process(pid.intValue))) continue;
+        total++;
+        NSNumber *layer = entry[(__bridge id)kCGWindowLayer], *onscreen = entry[(__bridge id)kCGWindowIsOnscreen];
+        if ([layer isKindOfClass:NSNumber.class] && layer.integerValue == 0 &&
+            [onscreen isKindOfClass:NSNumber.class] && onscreen.boolValue) visible++;
+    }
+    UIDiagnostics[@"windowServerStatus"] = @"OBSERVED";
+    UIDiagnostics[@"ownedWindowServerCount"] = @(total);
+    UIDiagnostics[@"ownedOnscreenNormalWindowCount"] = @(visible);
+}
+static NSArray *ObserveWindows(AXUIElementRef appAX) {
+    Liveness();
+    UIDiagnostics[@"applicationActive"] = B(Official.active);
+    UIDiagnostics[@"applicationHidden"] = B(Official.hidden);
+    UIDiagnostics[@"applicationFinishedLaunching"] = B(Official.finishedLaunching);
+    UIDiagnostics[@"activationPolicy"] = Official.activationPolicy == NSApplicationActivationPolicyRegular ? @"REGULAR" :
+        Official.activationPolicy == NSApplicationActivationPolicyAccessory ? @"ACCESSORY" :
+        Official.activationPolicy == NSApplicationActivationPolicyProhibited ? @"PROHIBITED" : @"UNKNOWN";
+    NSArray *windows = WindowSnapshot(appAX);
+    NSUInteger owned = 0, standard = 0, devtools = 0, missing = 0, other = 0, unowned = 0;
+    id focused = AX(appAX, kAXFocusedWindowAttribute);
+    BOOL focusedOwned = focused && CFGetTypeID((__bridge CFTypeRef)focused) == AXUIElementGetTypeID() &&
+        AXOwned((__bridge AXUIElementRef)focused);
+    AXUIElementRef main = NULL;
+    for (id entry in windows) {
+        if (CFGetTypeID((__bridge CFTypeRef)entry) != AXUIElementGetTypeID() || !AXOwned((__bridge AXUIElementRef)entry)) { unowned++; continue; }
+        AXUIElementRef window = (__bridge AXUIElementRef)entry; owned++;
+        NSString *role = AXString(window, kAXRoleAttribute, 80), *subrole = AXString(window, kAXSubroleAttribute, 80);
+        BOOL normal = [role isEqualToString:@"AXWindow"] && [subrole isEqualToString:@"AXStandardWindow"];
+        if (normal) standard++;
+        NSString *title = AXString(window, kAXTitleAttribute, 512);
+        if (!title) missing++; else if (DevToolsTitle(title)) devtools++; else other++;
+        id mainFlag = normal ? AX(window, kAXMainAttribute) : nil;
+        if (normal && focusedOwned && CFEqual((__bridge CFTypeRef)focused, window) && mainFlag &&
+            CFGetTypeID((__bridge CFTypeRef)mainFlag) == CFBooleanGetTypeID() && [mainFlag boolValue]) main = window;
+    }
+    UIDiagnostics[@"ownedAXWindowCount"] = @(owned);
+    UIDiagnostics[@"ownedStandardWindowCount"] = @(standard);
+    UIDiagnostics[@"unverifiedWindowOwnerCount"] = @(unowned);
+    UIDiagnostics[@"devToolsTitleClassCount"] = @(devtools);
+    UIDiagnostics[@"missingTitleCount"] = @(missing);
+    UIDiagnostics[@"otherTitleCount"] = @(other);
+    UIDiagnostics[@"focusedWindowOwned"] = B(focusedOwned);
+    UIDiagnostics[@"uniqueMainWindowFocused"] = B(standard == 1 && main != NULL);
+    if (!InitialMainWindow && standard == 1 && main && Official.active && Official.finishedLaunching)
+        InitialMainWindow = (AXUIElementRef)CFRetain(main);
+    return windows;
+}
+static NSArray *DevToolsCandidates(AXUIElementRef appAX) {
+    NSMutableArray *found = [NSMutableArray array];
+    for (id value in ObserveWindows(appAX)) {
+        AXUIElementRef window = (__bridge AXUIElementRef)value;
+        if (!AXOwned(window) || (InitialMainWindow && CFEqual(window, InitialMainWindow))) continue;
+        if (DevToolsTitle(AXString(window, kAXTitleAttribute, 512))) [found addObject:value];
+    }
+    UIDiagnostics[@"newDevToolsCandidateCount"] = @(found.count);
+    BOOL newWindow = NO;
+    for (id value in WindowSnapshot(appAX)) {
+        AXUIElementRef window = (__bridge AXUIElementRef)value;
+        if (AXOwned(window) && InitialMainWindow && !CFEqual(window, InitialMainWindow)) newWindow = YES;
+    }
+    UIDiagnostics[@"newOwnedWindowObserved"] = B(newWindow);
+    return found;
+}
+static AXUIElementRef DiscoverDevToolsMenu(AXUIElementRef appAX) {
+    id bar = AX(appAX, kAXMenuBarAttribute);
+    UIDiagnostics[@"menuBarObserved"] = B(bar && CFGetTypeID((__bridge CFTypeRef)bar) == AXUIElementGetTypeID());
+    if (![UIDiagnostics[@"menuBarObserved"] boolValue]) return NULL;
+    NSUInteger count = 0; AXUIElementRef selected = NULL;
+    for (id top in AXChildren((__bridge AXUIElementRef)bar, kAXChildrenAttribute)) {
+        AXUIElementRef menu = (__bridge AXUIElementRef)top;
+        NSString *title = AXString(menu, kAXTitleAttribute, 128);
+        BOOL developer = [title isEqualToString:@"Developer"], view = [title isEqualToString:@"View"];
+        if (developer) UIDiagnostics[@"developerTopMenuObserved"] = @YES;
+        if (view) UIDiagnostics[@"viewTopMenuObserved"] = @YES;
+        if (!developer && !view) continue;
+        for (id node in Walk(menu)) {
+            AXUIElementRef item = (__bridge AXUIElementRef)node;
+            NSString *role = AXString(item, kAXRoleAttribute, 80);
+            NSString *label = AXString(item, kAXTitleAttribute, 128);
+            if (![role isEqualToString:@"AXMenuItem"] || ![@[@"Toggle Developer Tools", @"Developer Tools", @"Open Developer Tools"] containsObject:label ?: @""]) continue;
+            UIDiagnostics[@"devToolsMenuItemObserved"] = @YES;
+            id enabled = AX(item, kAXEnabledAttribute);
+            if (enabled && CFGetTypeID((__bridge CFTypeRef)enabled) == CFBooleanGetTypeID() && [enabled boolValue]) {
+                count++; selected = item;
+            }
+        }
+    }
+    UIDiagnostics[@"enabledDevToolsMenuItemCount"] = @(count);
+    return count == 1 && selected ? (AXUIElementRef)CFRetain(selected) : NULL;
+}
 static void CheckInputFocus(void) {
     if (!InputWindow || !InputApp) return;
+    if (!Official.active) Fail(@"DEVTOOLS_INPUT_APPLICATION_NOT_ACTIVE");
     id window = AX(InputApp, kAXFocusedWindowAttribute);
     if (!window || !CFEqual((__bridge CFTypeRef)window, InputWindow)) Fail(@"DEVTOOLS_INPUT_WINDOW_FOCUS_CHANGED");
     if (InputPrompt) {
@@ -284,6 +429,7 @@ static NSDictionary *ReadMetadata(AXUIElementRef appAX, AXUIElementRef window, N
     AXUIElementRef output = OutputContainer(prompt);
     if (!output) { CFRelease(prompt); return nil; }
     Report[@"consoleOutputContainerIdentified"] = @YES;
+    Report[@"devToolsOpened"] = @YES; // Structural evidence, never a title-only claim.
     @try {
         Focus(appAX, window, prompt);
         InputPrompt = prompt;
@@ -337,6 +483,7 @@ int main(int argc, const char *argv[]) {
                     @"accountBusinessTested": @NO, @"fullEnvironmentAccepted": @NO,
                     @"firstLaunchReadsCovered": @NO, @"officialCodeModified": @NO} mutableCopy];
         Owned = [NSMutableDictionary dictionary]; Deadline = Now() + 140;
+        UIDiagnostics = [NSMutableDictionary dictionary]; Report[@"uiDiagnostics"] = UIDiagnostics;
         NSString *errorCode = nil;
         @try {
             if (argc != 6 || !Env(@"GITHUB_ACTIONS", @"true") || !Env(@"RUNNER_OS", @"macOS") ||
@@ -367,6 +514,7 @@ int main(int argc, const char *argv[]) {
             Stage(@"NORMAL_NS_WORKSPACE_LAUNCH");
             NSWorkspaceOpenConfiguration *configuration = [NSWorkspaceOpenConfiguration configuration];
             configuration.arguments = @[]; configuration.createsNewApplicationInstance = YES;
+            configuration.activates = YES;
             configuration.allowsRunningApplicationSubstitution = NO; configuration.addsToRecentItems = NO;
             configuration.promptsUserIfNeeded = NO;
             __block BOOL completed = NO; __block BOOL launchFailed = NO;
@@ -391,10 +539,32 @@ int main(int argc, const char *argv[]) {
             if (started < requested.timeIntervalSince1970 - 1.5 || started > NSDate.date.timeIntervalSince1970 + 1)
                 Fail(@"RETURNED_PID_START_TIME_NOT_VERIFIED");
             Owned[@(RootPID)] = entry;
-            [Official activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+            UIDiagnostics[@"activationRequestAccepted"] = B([Official activateWithOptions:NSApplicationActivateIgnoringOtherApps | NSApplicationActivateAllWindows]);
             AXUIElementRef appAX = AXUIElementCreateApplication(RootPID);
+            AXUIElementRef menuAction = NULL;
             @try {
-                Stage(@"OPENING_BUILTIN_DEVTOOLS"); Pause(3);
+                Stage(@"WAITING_FOR_OWNED_MAIN_WINDOW");
+                double uiEnd = MIN(Deadline, Now() + 8);
+                while (Now() < uiEnd) {
+                    ObserveWindows(appAX);
+                    if (InitialMainWindow && [UIDiagnostics[@"uniqueMainWindowFocused"] boolValue] &&
+                        Official.active && Official.finishedLaunching) break;
+                    Pause(0.2);
+                }
+                WindowServerDiagnostics();
+                if (!Official.active || !Official.finishedLaunching) Fail(@"OFFICIAL_UI_ACTIVATION_NOT_VERIFIED");
+                if (!InitialMainWindow || ![UIDiagnostics[@"uniqueMainWindowFocused"] boolValue]) {
+                    if ([UIDiagnostics[@"windowServerStatus"] isEqualToString:@"OBSERVED"] &&
+                        [UIDiagnostics[@"ownedOnscreenNormalWindowCount"] integerValue] > 0)
+                        Fail(@"OWNED_UI_VISIBLE_BUT_AX_MAIN_NOT_VERIFIED");
+                    Fail(@"OWNED_MAIN_WINDOW_NOT_OBSERVED");
+                }
+                UIDiagnostics[@"initialMainWindowVerified"] = @YES;
+                UIDiagnostics[@"initialActivationVerified"] = @YES;
+                InputApp = appAX; InputWindow = InitialMainWindow; InputPrompt = NULL;
+                CheckInputFocus();
+                Stage(@"DISCOVERING_PUBLIC_DEVTOOLS_MENU");
+                menuAction = DiscoverDevToolsMenu(appAX);
                 NSArray *candidates = @[];
                 for (NSUInteger attempt = 0; attempt < 2 && !candidates.count; attempt++) {
                     Stage(attempt ? @"OPENING_DOCUMENTED_LEGACY_DEVTOOLS_SHORTCUT" : @"OPENING_DOCUMENTED_DEVTOOLS_SHORTCUT");
@@ -404,17 +574,30 @@ int main(int argc, const char *argv[]) {
                     Key(34, flags);
                     double openEnd = MIN(Deadline, Now() + 5);
                     while (Now() < openEnd) {
-                        Liveness(); NSMutableArray *found = [NSMutableArray array];
-                        for (id value in AXChildren(appAX, kAXWindowsAttribute)) {
-                            NSString *title = AXString((__bridge AXUIElementRef)value, kAXTitleAttribute, 512);
-                            if ([title hasPrefix:@"DevTools"]) [found addObject:value];
-                        }
-                        if (found.count) { candidates = found; break; }
+                        candidates = DevToolsCandidates(appAX);
+                        if (candidates.count) break;
                         Pause(0.2);
                     }
+                    WindowServerDiagnostics();
+                    if (!candidates.count && [UIDiagnostics[@"newOwnedWindowObserved"] boolValue])
+                        Fail(@"OWNED_NEW_WINDOW_WITHOUT_DEVTOOLS_ATTRIBUTION");
+                }
+                if (!candidates.count && menuAction) {
+                    Stage(@"OPENING_UNIQUE_PUBLIC_DEVTOOLS_MENU_ITEM");
+                    CheckInputFocus(); RequireAXOwner(menuAction);
+                    AXError result = AXUIElementPerformAction(menuAction, kAXPressAction);
+                    UIDiagnostics[@"devToolsMenuActionStatus"] = AXStatus(result);
+                    UIDiagnostics[@"devToolsMenuActionInvoked"] = B(result == kAXErrorSuccess);
+                    double menuEnd = MIN(Deadline, Now() + 5);
+                    while (result == kAXErrorSuccess && Now() < menuEnd) {
+                        candidates = DevToolsCandidates(appAX);
+                        if (candidates.count) break;
+                        Pause(0.2);
+                    }
+                    WindowServerDiagnostics();
                 }
                 if (!candidates.count || candidates.count > 4) Fail(@"BUILTIN_DEVTOOLS_WINDOWS_NOT_IDENTIFIED");
-                Report[@"devToolsOpened"] = @YES; Stage(@"READING_FRESH_CONTENT_RENDERER_METADATA");
+                Stage(@"READING_FRESH_CONTENT_RENDERER_METADATA");
                 NSMutableArray *matched = [NSMutableArray array];
                 for (id value in candidates) {
                     Stage(@"READING_DEVTOOLS_WINDOW_METADATA");
@@ -444,7 +627,12 @@ int main(int argc, const char *argv[]) {
                 Report[@"originCategory"] = @"CLAUDE_HTTPS"; Report[@"initialTimeZone"] = before[@"zone"];
                 Report[@"confirmationTimeZone"] = after[@"zone"]; Report[@"freshMarkersVerified"] = @YES;
                 Report[@"sameDevToolsWindowObserved"] = @YES;
-            } @finally { InputApp = NULL; InputWindow = NULL; InputPrompt = NULL; CFRelease(appAX); }
+            } @finally {
+                InputApp = NULL; InputWindow = NULL; InputPrompt = NULL;
+                if (menuAction) CFRelease(menuAction);
+                if (InitialMainWindow) { CFRelease(InitialMainWindow); InitialMainWindow = NULL; }
+                CFRelease(appAX);
+            }
             Report[@"status"] = @"READ_ONLY_RENDERER_METADATA_OBSERVED";
             Report[@"code"] = @"STAGE1_REAL_GUI_METADATA_READBACK";
         } @catch (NSException *error) {

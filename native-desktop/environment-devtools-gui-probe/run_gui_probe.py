@@ -38,6 +38,24 @@ ALWAYS_FALSE = {
 }
 TEXT_KEYS = {"schema", "source", "status", "phase", "code", "permissionsScope", "runID", "originCategory",
              "initialTimeZone", "confirmationTimeZone", "shortcutCandidate"}
+UI_BOOLEAN_KEYS = {
+    "activationRequestAccepted", "applicationActive", "applicationHidden", "applicationFinishedLaunching",
+    "focusedWindowOwned", "uniqueMainWindowFocused", "newOwnedWindowObserved", "menuBarObserved",
+    "developerTopMenuObserved", "viewTopMenuObserved", "devToolsMenuItemObserved", "devToolsMenuActionInvoked",
+    "initialMainWindowVerified", "initialActivationVerified",
+}
+UI_COUNT_KEYS = {
+    "axWindowCount", "ownedWindowServerCount", "ownedOnscreenNormalWindowCount", "ownedAXWindowCount",
+    "ownedStandardWindowCount", "unverifiedWindowOwnerCount", "devToolsTitleClassCount", "missingTitleCount",
+    "otherTitleCount", "newDevToolsCandidateCount", "enabledDevToolsMenuItemCount",
+}
+UI_AX_STATUSES = {"OBSERVED", "NO_VALUE", "UNSUPPORTED", "API_DISABLED", "CANNOT_COMPLETE", "OTHER_AX_ERROR", "EMPTY", "LIMIT"}
+UI_ENUMS = {
+    "activationPolicy": {"REGULAR", "ACCESSORY", "PROHIBITED", "UNKNOWN"},
+    "axWindowStatus": UI_AX_STATUSES,
+    "windowServerStatus": {"OBSERVED", "UNAVAILABLE", "LIMIT", "NOT_OBSERVED_WITHOUT_CAPTURE_PERMISSION"},
+    "devToolsMenuActionStatus": UI_AX_STATUSES,
+}
 
 
 class ProbeError(Exception):
@@ -191,7 +209,7 @@ def parse_report(data, run_id):
         raise
     except Exception:
         fail("NATIVE_GUI_REPORT_INVALID_JSON")
-    if type(report) is not dict or set(report) - BOOLEAN_KEYS - TEXT_KEYS:
+    if type(report) is not dict or set(report) - BOOLEAN_KEYS - TEXT_KEYS - {"uiDiagnostics"}:
         fail("NATIVE_GUI_REPORT_UNKNOWN_FIELD")
     if (report.get("schema") != SCHEMA or report.get("source") != "PUBLIC_BUILTIN_DEVTOOLS_GUI" or
             report.get("permissionsScope") != "CURRENT_GUI_BROKER_ONLY" or report.get("runID") != run_id):
@@ -207,6 +225,8 @@ def parse_report(data, run_id):
             fail("NATIVE_GUI_REPORT_SYMBOLIC_CODE_INVALID")
     if report.get("shortcutCandidate") not in (None, "MCP_CURRENT_CMD_OPTION_I", "MCP_LEGACY_CMD_OPTION_SHIFT_I"):
         fail("NATIVE_GUI_SHORTCUT_NOT_DOCUMENTED_ENUM")
+    ui = report.get("uiDiagnostics", {})
+    validate_ui_diagnostics(ui)
     if report["status"] == "READ_ONLY_RENDERER_METADATA_OBSERVED":
         for key in ("devToolsOpened", "targetIdentified", "metadataReadbackAccepted", "cleanupVerified",
                     "permissionsCheckedHere", "accessibilityTrusted", "postEventAccess", "consolePromptIdentified",
@@ -215,12 +235,26 @@ def parse_report(data, run_id):
                 fail("NATIVE_GUI_READBACK_EVIDENCE_INCOMPLETE")
         if report.get("originCategory") != "CLAUDE_HTTPS":
             fail("NATIVE_GUI_ORIGIN_NOT_ALLOWLISTED")
+        if ui.get("initialMainWindowVerified") is not True or ui.get("initialActivationVerified") is not True:
+            fail("NATIVE_GUI_INITIAL_WINDOW_EVIDENCE_INCOMPLETE")
         zone = report.get("initialTimeZone")
         if not isinstance(zone, str) or not re.fullmatch(r"[A-Za-z0-9_+/-]{1,96}", zone) or report.get("confirmationTimeZone") != zone:
             fail("NATIVE_GUI_TIMEZONE_CONFIRMATION_INVALID")
     elif report["status"] != "NOT_ACCEPTED":
         fail("NATIVE_GUI_STATUS_NOT_ALLOWED")
     return report
+
+
+def validate_ui_diagnostics(value):
+    if type(value) is not dict or set(value) - UI_BOOLEAN_KEYS - UI_COUNT_KEYS - UI_ENUMS.keys():
+        fail("NATIVE_GUI_UI_DIAGNOSTIC_FIELD_NOT_ALLOWED")
+    for key, item in value.items():
+        if key in UI_BOOLEAN_KEYS and type(item) is not bool:
+            fail("NATIVE_GUI_UI_DIAGNOSTIC_BOOLEAN_INVALID")
+        if key in UI_COUNT_KEYS and item is not None and (type(item) is not int or not 0 <= item <= 4096):
+            fail("NATIVE_GUI_UI_DIAGNOSTIC_COUNT_INVALID")
+        if key in UI_ENUMS and (type(item) is not str or item not in UI_ENUMS[key]):
+            fail("NATIVE_GUI_UI_DIAGNOSTIC_ENUM_INVALID")
 
 
 def compile_broker(session, home):

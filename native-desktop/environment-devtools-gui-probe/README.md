@@ -26,6 +26,15 @@ PYTHONDONTWRITEBYTECODE=1 python3 native-devtools-gui-probe/run_gui_probe.py \
 7. 不读写剪贴板、不用 AppleScript、不截图、不读取 Cookie/Token/配置内容，不调用网络业务接口。按目标 PID 发送有限键盘事件；每段输入前核对 DevTools 窗口/Console prompt 焦点，变化即停。默认资料由官方 app 正常生成，不归档、不删除。
 8. broker 工作期限140秒，随后精确 TERM/KILL 清理已核对 PID/启动时间/路径的本轮进程；wrapper165秒后发 stop，再给10秒收敛。超限无法确认清理就失败，不输出绿色。无全局 pkill，不碰远控/Clash。未完成的启动请求也不能记清理已验证。原始 stderr 丢弃，固定阶段和失败码保留。
 
+## 首轮真实 GUI 反馈后的最小诊断修复
+
+首轮真实运行仅确认编译、权限和清理通过，未识别到 DevTools。已发送按键不足以判定窗口实际打开；这也不能证明开发设置被拒绝。
+
+- 正常启动后先等待官方进程 `active`、`finishedLaunching`、唯一 owned `AXStandardWindow` 及同一个实际 focused/main 窗口，核对激活结果；没有这些证据不发送快捷键。之后每段输入仍核对当前 active/focus。
+- 输出 `uiDiagnostics` 的固定布尔、计数、分类和 AX 错误枚举。区分 AX 为 EMPTY、UNSUPPORTED、CANNOT_COMPLETE 与实际窗口计数；未知计数为 null。可选 WindowServer 只取已归属 PID 的正常/可见窗口数量，不读取窗口名、截图或窗口正文。没有 capture 权限时跳过该可选诊断，不要求客户打开三项权限。
+- 仅识别菜单栏的 Developer/View 分类与三个固定内置 DevTools 菜单项标签。两条文档化快捷键均未出现窗口时，只有唯一 enabled 且 owned 的公开 DevTools 菜单项才尝试 AXPress，动作成功仍须观察真正的新窗口。没有匹配就失败，不点击任意开发/登录菜单。
+- DevTools 标题仅作候选分类，候选必须是新的 owned 窗口；`devToolsOpened=true` 还必须取得实际 Console prompt 及明确输出祖先结构，不能由标题或动作单独判定。开发设置仍只写官方 MCP 文档指定的新 Claude 目录，不猜测或批量写其他位置。
+
 输出 schema `hongai.official-devtools-gui-probe.v1`。`settingsWritten`、`devToolsOpened`、`targetIdentified`、`metadataReadbackAccepted`、`cleanupVerified` 分开。成功状态仅 `READ_ONLY_RENDERER_METADATA_OBSERVED`；原生硬件/helper/MCP/账号业务/首次启动覆盖/完整环境始终 false。该阶段不做 Sensors/Protocol Monitor 时区覆盖，后续必须在真实只读接入成功后另行实现与验收，不能把 `restored=false` 解释成已完成复原。
 
 ## 纯测试

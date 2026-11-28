@@ -37,7 +37,8 @@ class GuiProbeFixtures(unittest.TestCase):
         result.update(schema=subject.SCHEMA, source="PUBLIC_BUILTIN_DEVTOOLS_GUI",
                       status="READ_ONLY_RENDERER_METADATA_OBSERVED", code="STAGE1_REAL_GUI_METADATA_READBACK",
                       phase="CONFIRMING_SAME_DEVTOOLS_WINDOW_METADATA", permissionsScope="CURRENT_GUI_BROKER_ONLY",
-                      runID=self.run_id, originCategory="CLAUDE_HTTPS", initialTimeZone="UTC", confirmationTimeZone="UTC")
+                      runID=self.run_id, originCategory="CLAUDE_HTTPS", initialTimeZone="UTC", confirmationTimeZone="UTC",
+                      uiDiagnostics={"initialMainWindowVerified": True, "initialActivationVerified": True})
         return result
 
     def parse(self, value):
@@ -125,6 +126,30 @@ class GuiProbeFixtures(unittest.TestCase):
         self.assertEqual(size, 9)
         self.error("OFFICIAL_SOURCE_SIZE_LIMIT", lambda: subject.stream_hash(io.BytesIO(b"x" * 20), 16, float("inf")))
         self.error("OFFICIAL_SOURCE_HASH_TIME_LIMIT", lambda: subject.stream_hash(io.BytesIO(b"x"), 16, 0))
+
+    def test_ui_diagnostics_only_allow_counts_booleans_and_fixed_error_categories(self):
+        diagnostics = {"axWindowStatus": "UNSUPPORTED", "axWindowCount": None,
+                       "windowServerStatus": "OBSERVED", "ownedOnscreenNormalWindowCount": 1,
+                       "applicationActive": True, "activationPolicy": "REGULAR"}
+        subject.validate_ui_diagnostics(diagnostics)
+        for key in ("windowTitle", "menuText", "pid", "url", "axTree", "profilePath"):
+            self.error("NATIVE_GUI_UI_DIAGNOSTIC_FIELD_NOT_ALLOWED", lambda key=key: subject.validate_ui_diagnostics({key: "SYNTHETIC_PRIVATE"}))
+        self.error("NATIVE_GUI_UI_DIAGNOSTIC_ENUM_INVALID", lambda: subject.validate_ui_diagnostics({"axWindowStatus": "raw error path"}))
+        self.error("NATIVE_GUI_UI_DIAGNOSTIC_BOOLEAN_INVALID", lambda: subject.validate_ui_diagnostics({"applicationActive": 1}))
+        for number in (-1, 4097, True, "1"):
+            self.error("NATIVE_GUI_UI_DIAGNOSTIC_COUNT_INVALID", lambda number=number: subject.validate_ui_diagnostics({"axWindowCount": number}))
+
+    def test_keyboard_events_and_title_candidates_cannot_replace_initial_window_proof(self):
+        report = {**self.record(), "keyboardEventsSent": True,
+                  "uiDiagnostics": {"initialMainWindowVerified": False, "initialActivationVerified": False,
+                                    "newDevToolsCandidateCount": 2, "devToolsTitleClassCount": 2}}
+        self.error("NATIVE_GUI_INITIAL_WINDOW_EVIDENCE_INCOMPLETE", lambda: self.parse(report))
+
+    def test_no_ax_windows_and_unavailable_ax_are_distinct_diagnostic_states(self):
+        subject.validate_ui_diagnostics({"axWindowStatus": "EMPTY", "axWindowCount": 0,
+                                         "windowServerStatus": "OBSERVED", "ownedOnscreenNormalWindowCount": 0})
+        subject.validate_ui_diagnostics({"axWindowStatus": "CANNOT_COMPLETE", "axWindowCount": None,
+                                         "windowServerStatus": "OBSERVED", "ownedOnscreenNormalWindowCount": 1})
 
 
 if __name__ == "__main__":
