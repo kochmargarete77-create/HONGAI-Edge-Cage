@@ -22,6 +22,7 @@ $failureCode = $null
 $probeStage = 'CI_GUARD'
 $stageFallbacks = @{
     CI_GUARD='WINDOWS_CI_GUARD_FAILED'; SESSION_VALIDATION='WINDOWS_CI_SESSION_VALIDATION_FAILED'
+    POWERSHELL_MODULE_COMPATIBILITY='WINDOWS_CI_POWERSHELL_MODULE_COMPATIBILITY_FAILED'
     PROFILE_PRECHECK='WINDOWS_CI_PROFILE_PRECHECK_FAILED'; PACKAGE_DISCOVERY='WINDOWS_CI_PACKAGE_DISCOVERY_FAILED'
     PACKAGE_MANIFEST='WINDOWS_CI_PACKAGE_MANIFEST_FAILED'; PACKAGE_SIGNATURE='WINDOWS_CI_PACKAGE_SIGNATURE_FAILED'
     NATIVE_BRIDGE_COMPILE='WINDOWS_CI_NATIVE_BRIDGE_COMPILE_FAILED'; EXISTING_PROCESS_CHECK='WINDOWS_CI_EXISTING_PROCESS_CHECK_FAILED'
@@ -36,6 +37,7 @@ $stageFallbacks = @{
 $knownFailureCodes = @(
     'WINDOWS_RENDERER_PROBE_TIMEOUT','WINDOWS_RENDERER_PROBE_CONTROL_STOPPED','WINDOWS_RENDERER_PROBE_UNKNOWN_CONTROL','WINDOWS_RENDERER_PROBE_CONTROL_READ_FAILED',
     'SESSION_DIRECTORY_NOT_PLAIN','OFFICIAL_PROCESS_IDENTITY_MISMATCH','OFFICIAL_PROCESS_SIGNATURE_INVALID','OFFICIAL_PROCESS_PUBLISHER_INVALID',
+    'OFFICIAL_SIGNATURE_LOOKUP_EXCEPTION','OFFICIAL_SIGNATURE_COMMAND_UNAVAILABLE',
     'CI_ONLY_GITHUB_HOSTED_WINDOWS_REQUIRED','ABSOLUTE_CI_SESSION_DIRECTORY_REQUIRED','SESSION_MUST_BE_BENEATH_RUNNER_TEMP','SESSION_ANCESTRY_INVALID',
     'CI_PROFILE_MUST_NOT_EXIST','DEFAULT_PROFILE_PRESENT_NO_PROBE','OFFICIAL_REGISTERED_PACKAGE_REQUIRED','OFFICIAL_APPLICATION_ID_REQUIRED',
     'OFFICIAL_IMAGE_OUTSIDE_PACKAGE','OFFICIAL_SIGNATURE_REQUIRED','OFFICIAL_PUBLISHER_REQUIRED','EXISTING_OFFICIAL_PROCESS_NO_PROBE',
@@ -87,10 +89,17 @@ function Assert-PlainDirectory([string]$Path) {
     if (-not $item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { Reject 'SESSION_DIRECTORY_NOT_PLAIN' }
 }
 
+function Get-OfficialSignature([string]$SelectedImage) {
+    # The parent Node process may inherit pwsh 7's PSModulePath. This helper
+    # runs Windows PowerShell 5, so use its explicitly loaded Security module.
+    try { return (Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $SelectedImage -ErrorAction Stop) }
+    catch { Reject 'OFFICIAL_SIGNATURE_LOOKUP_EXCEPTION' }
+}
+
 function Get-VerifiedFact([uint32]$Id) {
     $fact = [HongaiRendererCi.Native]::Read($Id)
     if (-not $fact.Running -or $fact.Package -cne $packageName -or -not $fact.Image.StartsWith($packageRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { Reject 'OFFICIAL_PROCESS_IDENTITY_MISMATCH' }
-    $signature = Get-AuthenticodeSignature -LiteralPath $fact.Image
+    $signature = Get-OfficialSignature $fact.Image
     if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate) { Reject 'OFFICIAL_PROCESS_SIGNATURE_INVALID' }
     $publisher = $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
     if ($publisher -cnotin @('Anthropic, PBC', 'Anthropic PBC')) { Reject 'OFFICIAL_PROCESS_PUBLISHER_INVALID' }
@@ -138,6 +147,11 @@ function Test-IsolatedArguments([uint32]$Id, [string]$SelectedProfile) {
 try {
     # A customer must never reach Add-Type/activation by invoking this helper.
     if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or [string]::IsNullOrEmpty($env:RUNNER_TEMP)) { Reject 'CI_ONLY_GITHUB_HOSTED_WINDOWS_REQUIRED' }
+    Set-ProbeStage 'POWERSHELL_MODULE_COMPATIBILITY'
+    $env:PSModulePath = (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\Modules') + ';' + (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules')
+    Import-Module -Name (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -Force -ErrorAction Stop | Out-Null
+    $signatureCommand = Get-Command 'Microsoft.PowerShell.Security\Get-AuthenticodeSignature' -ErrorAction Stop
+    if ($signatureCommand.ModuleName -cne 'Microsoft.PowerShell.Security' -or $signatureCommand.CommandType -ne 'Cmdlet') { Reject 'OFFICIAL_SIGNATURE_COMMAND_UNAVAILABLE' }
     Set-ProbeStage 'SESSION_VALIDATION'
     if (-not [IO.Path]::IsPathRooted($SessionDirectory)) { Reject 'ABSOLUTE_CI_SESSION_DIRECTORY_REQUIRED' }
     $runnerRoot = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd([IO.Path]::DirectorySeparatorChar)
@@ -175,7 +189,7 @@ try {
     $exe = [IO.Path]::GetFullPath((Join-Path $packageRoot ([string]$app.Executable)))
     if (-not $exe.StartsWith($packageRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { Reject 'OFFICIAL_IMAGE_OUTSIDE_PACKAGE' }
     Set-ProbeStage 'PACKAGE_SIGNATURE'
-    $signature = Get-AuthenticodeSignature -LiteralPath $exe
+    $signature = Get-OfficialSignature $exe
     if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate) { Reject 'OFFICIAL_SIGNATURE_REQUIRED' }
     $publisher = $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
     if ($publisher -cnotin @('Anthropic, PBC', 'Anthropic PBC')) { Reject 'OFFICIAL_PUBLISHER_REQUIRED' }

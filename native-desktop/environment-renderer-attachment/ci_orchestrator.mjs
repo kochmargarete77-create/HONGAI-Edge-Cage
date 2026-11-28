@@ -3,10 +3,12 @@ import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {probeRenderer} from './renderer_probe.mjs';
+import {acceptedCleanup} from './launch_protocol.mjs';
 
 const directory=fileURLToPath(new URL('.',import.meta.url));
 const output=resolve(process.env.HONGAI_RENDERER_EVIDENCE??'');
-let helper,ready=false,probe,terminal=false,buffer='',bytes=0,evidenceAllowed=false;
+let helper,ready=false,probe,buffer='',bytes=0,evidenceAllowed=false;
+const events=[];
 const symbolic = value => /^[A-Z0-9_]{1,100}$/.test(value??'')?value:'CI_PROBE_FAILED';
 async function main(){
   if(process.env.GITHUB_ACTIONS!=='true'||process.env.RUNNER_ENVIRONMENT!=='github-hosted'||!process.env.HONGAI_RENDERER_EVIDENCE)throw Error('DISPOSABLE_NATIVE_CI_ONLY');
@@ -18,16 +20,17 @@ async function main(){
   const args=process.platform==='darwin'?[join(directory,'mac_ci_probe.py'),process.env.HONGAI_OFFICIAL_CI_APP,session]:['-NoProfile','-NonInteractive','-File',join(directory,'windows_ci_probe.ps1'),'-SessionDirectory',session];
   const program=process.platform==='darwin'?'python3':join(process.env.WINDIR,'System32','WindowsPowerShell','v1.0','powershell.exe');
   helper=spawn(program,args,{shell:false,windowsHide:true,stdio:['pipe','pipe','pipe']});
+  const closed=new Promise(resolve=>helper.once('close',(code,signal)=>resolve({code,signal})));
   let readyResolve,readyReject; const isReady=new Promise((resolve,reject)=>{readyResolve=resolve;readyReject=reject;});
   helper.stdout.setEncoding('utf8');
   helper.stdout.on('data',data=>{
-    bytes+=Buffer.byteLength(data);if(bytes>32768){readyReject(Error('LAUNCHER_OUTPUT_LIMIT'));helper.stdin.end();return;}
+    bytes+=Buffer.byteLength(data);if(bytes>32768){events.push({type:'error',code:'LAUNCHER_OUTPUT_LIMIT'});readyReject(Error('LAUNCHER_OUTPUT_LIMIT'));helper.stdin.end();return;}
     buffer+=data;
     for(;;){const end=buffer.indexOf('\n');if(end<0)break;const line=buffer.slice(0,end);buffer=buffer.slice(end+1);let event;
-      try{event=JSON.parse(line);}catch{readyReject(Error('LAUNCHER_OUTPUT_NOT_SYMBOLIC_JSON'));helper.stdin.end();return;}
+      try{event=JSON.parse(line);}catch{events.push({type:'error',code:'LAUNCHER_OUTPUT_NOT_SYMBOLIC_JSON'});readyReject(Error('LAUNCHER_OUTPUT_NOT_SYMBOLIC_JSON'));helper.stdin.end();return;}
+      events.push(event);
       if(event.type==='ready'){if(ready){readyReject(Error('LAUNCHER_DUPLICATE_READY'));return;}ready=true;readyResolve(event);}
-      if(event.type==='error'){terminal=true;readyReject(Error(symbolic(event.code)));}
-      if(event.type==='finished')terminal=true;
+      if(event.type==='error')readyReject(Error(symbolic(event.code)));
     }
   });
   // Native stderr may contain package paths or client diagnostics. Do not
@@ -36,6 +39,7 @@ async function main(){
   helper.once('error',()=>readyReject(Error('NATIVE_CI_HELPER_UNAVAILABLE')));
   helper.once('close',()=>{if(!ready)readyReject(Error('NATIVE_CI_HELPER_ENDED_BEFORE_READY'));});
   const timer=setTimeout(()=>readyReject(Error('NATIVE_CI_READY_TIMEOUT')),60000);
+  let failure=null,cleanup=null;
   try{
     const launch=await isReady;
     const model=JSON.parse(await readFile(new URL('./fixtures/'+(process.platform==='win32'?'windows-x64.json':process.arch==='arm64'?'macos-arm64.json':'macos-x64.json'),import.meta.url),'utf8'));
@@ -44,12 +48,20 @@ async function main(){
     // with the host's default as proof of model adoption.
     model.hardware.cpu.logicalCores=3; model.regional.timeZone='America/New_York';model.regional.locale='en-US';
     probe=await probeRenderer(launch.port,model,launch);
-    await writeFile(join(output,'official-renderer-model-probe.json'),JSON.stringify(probe,null,2)+'\n',{flag:'wx'});
     if(!probe.rendererModelReadbackAccepted)throw Error('ACTUAL_RENDERER_MODEL_READBACK_NOT_ACCEPTED');
-    console.log(JSON.stringify({source:probe.source,rendererModelReadbackAccepted:true,fullEnvironmentAccepted:false}));
-  }finally{clearTimeout(timer);helper.stdin.end('stop\n');}
-  const stopped=helper.exitCode!==null||helper.signalCode!==null||await Promise.race([new Promise(resolve=>helper.once('close',()=>resolve(true))),new Promise(resolve=>setTimeout(()=>resolve(false),20000))]);
-  if(!stopped||!terminal)throw Error('OWNED_CI_CLEANUP_NOT_CONFIRMED');
+  }catch(error){failure=error;}finally{
+    clearTimeout(timer);if(helper.stdin.writable)helper.stdin.end('stop\n');
+    cleanup=await Promise.race([closed,new Promise(resolve=>setTimeout(()=>resolve(null),30000))]);
+  }
+  const cleanupAccepted=Boolean(cleanup&&acceptedCleanup(events,cleanup.code,cleanup.signal));
+  if(probe){probe.launcherSessionAccepted=cleanupAccepted;probe.testAccepted=cleanupAccepted&&!failure;await writeFile(join(output,'official-renderer-model-probe.json'),JSON.stringify(probe,null,2)+'\n',{flag:'wx'});}
+  const lastError=events.findLast(x=>x.type==='error');
+  const observed=lastError?.processExit;
+  const officialProcessExit=observed&&typeof observed.observed==='boolean'?{observed:observed.observed,exitCode:Number.isInteger(observed.exitCode)&&observed.exitCode>=-128&&observed.exitCode<=255?observed.exitCode:null,signalNumber:Number.isInteger(observed.signalNumber)&&observed.signalNumber>=0&&observed.signalNumber<=128?observed.signalNumber:null,signalName:typeof observed.signalName==='string'&&/^SIG[A-Z0-9]{1,20}$/.test(observed.signalName)?observed.signalName:null}:null;
+  await writeFile(join(output,'launcher-outcome.json'),JSON.stringify({cleanupAccepted,exitCode:cleanup?.code??null,signal:cleanup?.signal??null,readyReceived:ready,lastErrorCode:lastError?symbolic(lastError.code):null,phase:lastError?.phase?symbolic(lastError.phase):lastError?.stage?symbolic(lastError.stage):null,startupMethod:lastError?.startupMethod?symbolic(lastError.startupMethod):null,officialProcessExit},null,2)+'\n');
+  if(failure)throw failure;
+  if(!cleanupAccepted)throw Error(lastError?symbolic(lastError.code):'OWNED_CI_CLEANUP_NOT_CONFIRMED');
+  console.log(JSON.stringify({source:probe.source,rendererModelReadbackAccepted:true,launcherSessionAccepted:true,fullEnvironmentAccepted:false}));
 }
 
 try{await main();}catch(error){

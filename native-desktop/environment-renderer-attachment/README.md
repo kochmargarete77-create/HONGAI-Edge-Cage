@@ -28,6 +28,8 @@ stdout 是 JSON Lines，仅有以下记录：
 
 ## 证据范围
 
+终态额外包含固定阶段 `phase`、`startupMethod=DIRECT_VERIFIED_EXECUTABLE`、`cleanupVerified` 和 `processExit`（observed / exitCode / signalNumber / signalName）。只记录清理前观察到的自然退出；例如负返回值 -5 表示 Darwin SIGTRAP，不记成普通 exit 1。由 helper 发出的 TERM/KILL 不冒充原始崩溃；未观察到自然退出时各值保持 null。仍不保存 stderr、崩溃正文、profile 或 URL。
+
 - 端口必须来自本轮新 profile 中独有、普通文件类型的 `DevToolsActivePort`；解析仅取端口，不输出文件里的调试 URL。lsof 必须显示该端口全部为本轮已记录身份的 IPv4 loopback 监听。
 - `profileIsolationVerified` 的范围是**临时 Chromium profile 标记 + 已知默认候选前后未出现**。这不证明应用没有其他自定义存储位置，也不证明 Keychain/所有 renderer/helper/原生硬件读取已被隔离或替换。默认候选本轮出现即失败，不回退到它们，不清理它们。
 - 不读取登录态或页面，但原版应用首次启动仍可能自行进行未认证联网。本 helper 不拦截它，也不能宣称生产服务完全零接触。它本身仅使用 ps/lsof/codesign 的有界只读命令；不捕获网络请求或 TLS。

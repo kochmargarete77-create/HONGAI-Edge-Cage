@@ -311,6 +311,26 @@ def emit(value):
     print(json.dumps(value, separators=(",", ":")), flush=True)
 
 
+def process_exit_metadata(returncode):
+    # Darwin signal numbers are explicit so Windows pure fixtures cannot turn a
+    # POSIX signal into a fabricated ordinary exit code.
+    names = {1: "SIGHUP", 2: "SIGINT", 3: "SIGQUIT", 4: "SIGILL", 5: "SIGTRAP",
+             6: "SIGABRT", 7: "SIGEMT", 8: "SIGFPE", 9: "SIGKILL", 10: "SIGBUS",
+             11: "SIGSEGV", 12: "SIGSYS", 13: "SIGPIPE", 14: "SIGALRM", 15: "SIGTERM",
+             16: "SIGURG", 17: "SIGSTOP", 18: "SIGTSTP", 19: "SIGCONT", 20: "SIGCHLD",
+             21: "SIGTTIN", 22: "SIGTTOU", 23: "SIGIO", 24: "SIGXCPU", 25: "SIGXFSZ",
+             26: "SIGVTALRM", 27: "SIGPROF", 28: "SIGWINCH", 29: "SIGINFO", 30: "SIGUSR1", 31: "SIGUSR2"}
+    if returncode is None:
+        return {"observed": False, "exitCode": None, "signalNumber": None, "signalName": None}
+    if type(returncode) is not int:
+        fail("PROCESS_EXIT_METADATA_INVALID")
+    if returncode < 0:
+        number = -returncode
+        return {"observed": True, "exitCode": None, "signalNumber": number,
+                "signalName": names.get(number, "UNKNOWN_SIGNAL")}
+    return {"observed": True, "exitCode": returncode, "signalNumber": None, "signalName": None}
+
+
 def run_probe(raw_app, raw_session):
     require_disposable_ci(sys.platform, os.environ)
     candidates = default_profile_candidates(Path.home())
@@ -325,13 +345,17 @@ def run_probe(raw_app, raw_session):
     arguments = (str(executable), "--user-data-dir=" + str(session / "profile"),
                  "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1")
     process, owned, failure = None, {}, None
+    phase, natural_exit, clean = "STARTING_VERIFIED_EXECUTABLE", process_exit_metadata(None), None
     try:
         process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL, cwd=session, env=environment,
                                    start_new_session=True, shell=False)
+        phase = "WAITING_FOR_TEMP_PROFILE_ENDPOINT"
         deadline, port = time.monotonic() + MAX_RUNTIME, None
         while time.monotonic() < deadline:
-            if process.poll() is not None:
+            returncode = process.poll()
+            if returncode is not None:
+                natural_exit = process_exit_metadata(returncode)
                 fail("OFFICIAL_TEST_PROCESS_EXITED")
             if not default_profile_absent(candidates):
                 fail("DEFAULT_CLAUDE_PROFILE_CREATED_DURING_TEST")
@@ -354,10 +378,13 @@ def run_probe(raw_app, raw_session):
         emit({"type": "ready", "port": port, "pid": process.pid,
               "signatureVerified": True, "profileIsolationVerified": True,
               "loopbackListenerVerified": True})
+        phase = "CDP_CONTROL_WINDOW"
         with selectors.DefaultSelector() as selector:
             selector.register(sys.stdin.buffer, selectors.EVENT_READ)
             while time.monotonic() < deadline:
-                if process.poll() is not None:
+                returncode = process.poll()
+                if returncode is not None:
+                    natural_exit = process_exit_metadata(returncode)
                     fail("OFFICIAL_TEST_PROCESS_EXITED")
                 if not default_profile_absent(candidates):
                     fail("DEFAULT_CLAUDE_PROFILE_CREATED_DURING_TEST")
@@ -366,9 +393,11 @@ def run_probe(raw_app, raw_session):
                 if selector.select(0.2):
                     data = os.read(sys.stdin.fileno(), 4097)
                     if not data:
+                        phase = "STOP_REQUESTED_BY_EOF"
                         break
                     if len(data) > 4096 or data.strip() not in (b"stop", b'{"action":"stop"}', b'{"type":"stop"}'):
                         fail("PROBE_CONTROL_MESSAGE_NOT_ALLOWED")
+                    phase = "STOP_REQUESTED_BY_CONTROL"
                     break
             else:
                 fail("CI_PROBE_LIFETIME_LIMIT")
@@ -384,7 +413,9 @@ def run_probe(raw_app, raw_session):
                 clean = False
             if not clean:
                 failure = "TEST_PROCESS_CLEANUP_REQUIRES_REVIEW"
-    emit({"type": "error" if failure else "finished", "code": failure or "OWNED_TEST_PROCESSES_STOPPED"})
+    emit({"type": "error" if failure else "finished", "code": failure or "OWNED_TEST_PROCESSES_STOPPED",
+          "phase": phase, "startupMethod": "DIRECT_VERIFIED_EXECUTABLE", "processExit": natural_exit,
+          "cleanupVerified": clean})
     return 2 if failure else 0
 
 

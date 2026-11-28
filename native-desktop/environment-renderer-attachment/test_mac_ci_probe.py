@@ -140,6 +140,18 @@ class MacProbeTests(unittest.TestCase):
         report = json.loads(stream.getvalue())
         self.assertEqual(report, {"type": "error", "code": "DISPOSABLE_GITHUB_HOSTED_MACOS_REQUIRED"})
 
+    def test_natural_exit_and_mac_signal_metadata_are_distinct(self):
+        self.assertEqual(subject.process_exit_metadata(1), {"observed": True, "exitCode": 1, "signalNumber": None, "signalName": None})
+        self.assertEqual(subject.process_exit_metadata(-5), {"observed": True, "exitCode": None, "signalNumber": 5, "signalName": "SIGTRAP"})
+        self.assertEqual(subject.process_exit_metadata(-6)["signalName"], "SIGABRT")
+        self.assertEqual(subject.process_exit_metadata(0)["exitCode"], 0)
+
+    def test_cleanup_does_not_invent_natural_process_exit(self):
+        value = subject.process_exit_metadata(None)
+        self.assertFalse(value["observed"])
+        self.assertIsNone(value["signalNumber"])
+        self.error("PROCESS_EXIT_METADATA_INVALID", lambda: subject.process_exit_metadata("signal text"))
+
 
 if __name__ == "__main__":
     unittest.main()

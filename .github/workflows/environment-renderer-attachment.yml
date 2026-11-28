@@ -32,7 +32,7 @@ jobs:
           set -euo pipefail
           export TMPDIR="$RUNNER_TEMP/hongai-renderer-tmp/"
           mkdir -p "$TMPDIR" dist
-          node --test renderer_probe.test.mjs > dist/protocol-tests.txt
+          node --test renderer_probe.test.mjs launch_protocol.test.mjs > dist/protocol-tests.txt
           python3 -m unittest -v test_mac_ci_probe > dist/mac-launcher-tests.txt 2>&1
           official="$(mktemp -d "$RUNNER_TEMP/hongai-official-renderer-XXXXXX")"
           python3 ../environment-capabilities/fetch_official.py --platform mac --directory "$official" > dist/official-source.json
@@ -51,7 +51,7 @@ jobs:
           $env:TEMP=Join-Path $env:RUNNER_TEMP 'hongai-renderer-tmp'
           $env:TMP=$env:TEMP
           New-Item -ItemType Directory -Path $env:TEMP,dist -Force|Out-Null
-          node --test renderer_probe.test.mjs > dist/protocol-tests.txt
+          node --test renderer_probe.test.mjs launch_protocol.test.mjs > dist/protocol-tests.txt
           if($LASTEXITCODE){throw 'RENDERER_PROTOCOL_TESTS_FAILED'}
           $official=Join-Path $env:TEMP 'official'
           New-Item -ItemType Directory -Path $official -Force|Out-Null
