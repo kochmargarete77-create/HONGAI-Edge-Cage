@@ -21,8 +21,11 @@ type environmentSupportEvent struct {
 }
 
 type environmentSupportOptions struct {
-	SettingsCached bool
-	Settings       *EnvironmentSettings
+	SettingsCached  bool
+	Settings        *EnvironmentSettings
+	CoherenceCached bool
+	Coherence       *coherenceReport
+	CoherenceStatus string
 }
 
 // Support exports are intentionally constructed from selected fields rather
@@ -76,6 +79,16 @@ func environmentSupportReport(ctx context.Context, root string, inventory func(c
 		report["profileCandidateExists"] = inv.Client.ProfileExists
 		report["timeZoneMatchesOrder"] = settingsError == nil && inv.TimeZone == settings.TimeZone
 	}
+	coherenceStatus := "NOT_RUN"
+	var coherence *coherenceReport
+	if len(options) > 0 && options[0].CoherenceCached {
+		coherence, coherenceStatus = options[0].Coherence, options[0].CoherenceStatus
+	} else if previous, err := loadEnvironmentCoherence(root); err != nil {
+		coherenceStatus = "RESTORE_REVIEW"
+	} else if previous != nil {
+		coherence, coherenceStatus = previous, "PREVIOUS_SESSION"
+	}
+	report["realCoherenceSummary"] = environmentCoherenceSummary(coherence, coherenceStatus)
 	events, eventStatus := environmentSupportEvents(root)
 	report["events"] = events
 	report["eventStatus"] = eventStatus
@@ -110,6 +123,7 @@ func environmentVersionStringSafe(v string) bool {
 func environmentSupportCode(code string) string {
 	switch code {
 	case "SUCCESS", "REQUESTED", "SAVE_REQUESTED", "SAVED_NO_HOST_CHANGE", "STARTED_LOOPBACK_ONLY", "STOPPED_NETWORK_AND_CLIENT_UNCHANGED",
+		"COHERENCE_CHECK_COMPLETED", "COHERENCE_RECORD_SAVE_FAILED", "COHERENCE_COLLECTION_CANCELLED", "COHERENCE_COLLECTOR_UNAVAILABLE", "COHERENCE_REPORT_INVALID",
 		"INVENTORY_COMPLETED_NO_ACCOUNT_READ", "THREE_TRACE_SAMPLES_MATCH", "PROXY_OR_TRACE_UNAVAILABLE", "FINAL_EXIT_MISMATCH",
 		"HEALTH_NOT_ACCEPTED_NO_LAUNCH", "VERIFIED_ENTRY_ACTIVATION_REQUESTED", "OFFICIAL_ACTIVATION_REQUESTED_ACCOUNT_TEST_PENDING",
 		"PROXY_HEALTH_NOT_ACCEPTED_NO_CLIENT_LAUNCH", "WORKBENCH_OPERATION_CANCELLED", "VERIFIED_OFFICIAL_CLIENT_REQUIRED",
@@ -125,7 +139,7 @@ func environmentSupportCode(code string) string {
 
 func environmentSupportKind(kind string) string {
 	switch kind {
-	case "WORKBENCH", "SETTINGS", "INVENTORY", "PROBE", "LAUNCH", "DAILY_LAUNCH":
+	case "WORKBENCH", "SETTINGS", "INVENTORY", "COHERENCE", "PROBE", "LAUNCH", "DAILY_LAUNCH":
 		return kind
 	default:
 		return "UNLISTED_OPERATION_REDACTED"

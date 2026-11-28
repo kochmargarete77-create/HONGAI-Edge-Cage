@@ -16,6 +16,20 @@ spec.loader.exec_module(package)
 
 
 class MacInstallerGuards(unittest.TestCase):
+    def test_new_versions_require_the_reopen_launcher_before_output(self):
+        root = os.environ.get("HONGAI_MAC_PACKAGE_TEST_ROOT")
+        if not root:
+            self.skipTest("explicit fixture root required")
+        with tempfile.TemporaryDirectory(prefix="mac-new-launcher-", dir=root) as raw:
+            directory = Path(raw)
+            runtime = directory / "runtime"
+            runtime.write_bytes(b"fixture runtime")
+            with mock.patch.object(package, "native_only"):
+                with self.assertRaisesRegex(RuntimeError, "SHORT_LIVED_LAUNCHER_REQUIRED"):
+                    package.build(argparse.Namespace(runtime=str(runtime), sha256=package.digest(runtime), version="0.3.2", output=str(directory/"out")))
+            self.assertFalse((directory/"out").exists())
+        self.assertEqual(package.version_key("13.0"), package.version_key("13.0.0"))
+
     def test_actual_productbuild_distribution_keeps_embedded_component(self):
         actual = Path(__file__).with_name("fixture-productbuild-distribution.xml")
         distribution = ET.parse(actual).getroot()

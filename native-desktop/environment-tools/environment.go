@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const environmentVersion = "0.3.0-environment-preview"
+const environmentVersion = "0.3.2-environment-preview"
 
 type EnvironmentSettings struct {
 	Version                 int    `json:"version"`
@@ -382,7 +382,7 @@ func removeEnvironment(root string) (map[string]any, error) {
 	if e != nil {
 		return nil, errors.New("ENVIRONMENT_DIRECTORY_UNREADABLE")
 	}
-	allowed := map[string]bool{"environment-receipt.json": true, "environment-owner.json": true, "environment-settings.sealed": true, "workbench-address.sealed": true, "HONGAI-Environment.cmd": true, "HONGAI-Environment.command": true, "environment-events.jsonl": true, "environment-events.jsonl.1": true, "environment-events.jsonl.2": true, "environment-events.jsonl.3": true, "environment-install.lock": true, "workbench-active.lock": true, "environment-events.lock": true, ".environment-operations.guard": true, "mcp": true, ".DS_Store": true}
+	allowed := map[string]bool{"environment-receipt.json": true, "environment-owner.json": true, "environment-settings.sealed": true, "workbench-address.sealed": true, "HONGAI-Environment.cmd": true, "HONGAI-Environment.command": true, "environment-events.jsonl": true, "environment-events.jsonl.1": true, "environment-events.jsonl.2": true, "environment-events.jsonl.3": true, "environment-install.lock": true, "workbench-active.lock": true, "environment-events.lock": true, ".environment-operations.guard": true, "mcp": true, ".DS_Store": true, "real-coherence-last.json": true}
 	for _, entry := range entries {
 		if entry.Type()&os.ModeSymlink != 0 {
 			return nil, errors.New("ENVIRONMENT_LINK_REQUIRES_MANUAL_REVIEW")
@@ -471,7 +471,11 @@ func executeEnvironment(args []string) error {
 	if e := f.Parse(args); e != nil || f.NArg() != 0 {
 		return errors.New("ENVIRONMENT_ARGUMENTS_INVALID")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	duration := 45 * time.Second
+	if command == "coherence" {
+		duration = 85 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), duration)
 	defer cancel()
 	if command == "inventory" {
 		r, e := inventoryEnvironment(ctx)
@@ -488,6 +492,19 @@ func executeEnvironment(args []string) error {
 		}
 	}
 	switch command {
+	case "coherence":
+		r, e := environmentRoot(*root, false)
+		if e != nil || !validEnvironmentOwner(r) {
+			return errors.New("COHERENCE_OWNED_ENVIRONMENT_REQUIRED")
+		}
+		report, e := collectRealCoherenceReport(ctx)
+		if e != nil {
+			return e
+		}
+		if e = saveEnvironmentCoherence(r, report); e != nil {
+			return e
+		}
+		return json.NewEncoder(os.Stdout).Encode(environmentCoherenceSummary(&report, "COMPLETED"))
 	case "support":
 		r, e := environmentSupportReport(ctx, *root, inventoryEnvironment)
 		if e != nil {

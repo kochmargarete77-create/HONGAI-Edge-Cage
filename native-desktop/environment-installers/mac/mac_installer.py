@@ -28,6 +28,7 @@ APP_NAME = "HONG AI Environment.app"
 APP_ID = "com.hongai.environment.workbench"
 PKG_ID = APP_ID + ".pkg"
 EXECUTABLE = "hongai-environment"
+LAUNCHER = "hongai-workbench-launcher"
 COMPONENT = "HONGAI-Environment-component.pkg"
 ALLOWED_APP_FILES = {
     "Contents/Info.plist", "Contents/PkgInfo", "Contents/MacOS/" + EXECUTABLE,
@@ -37,6 +38,11 @@ ALLOWED_APP_FILES = {
 
 def fail(code):
     raise RuntimeError(code)
+
+
+def version_key(value):
+    numbers = tuple(int(n) for n in value.split("."))
+    return numbers + (0,) * max(0, 3-len(numbers))
 
 
 def run(argv, allowed=(0,)):
@@ -109,7 +115,7 @@ def mach_metadata(binary):
                 minima[arch] = fields[1]
         if arch not in minima:
             fail("MACHO_MINIMUM_OS_NOT_FOUND: " + arch)
-    minimum = max(minima.values(), key=lambda x: tuple(int(n) for n in x.split(".")))
+    minimum = max(minima.values(), key=version_key)
     return archs, minima, minimum
 
 
@@ -163,12 +169,21 @@ def build(args):
         fail("INPUT_RUNTIME_SHA256_MISMATCH")
     if not re.fullmatch(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}", args.version):
         fail("NUMERIC_THREE_COMPONENT_VERSION_REQUIRED")
+    launcher_source = real_input(args.launcher) if getattr(args, "launcher", None) else None
+    if tuple(int(v) for v in args.version.split(".")) >= (0, 3, 2) and not launcher_source:
+        fail("SHORT_LIVED_LAUNCHER_REQUIRED_FOR_THIS_VERSION")
+    if launcher_source and (not re.fullmatch(r"[a-fA-F0-9]{64}", getattr(args, "launcher_sha256", "") or "") or digest(launcher_source) != args.launcher_sha256.lower()):
+        fail("INPUT_LAUNCHER_SHA256_MISMATCH")
     icon_source = real_input(args.icon) if getattr(args, "icon", None) else None
     if icon_source:
         header = icon_source.read_bytes()
         if len(header) < 8 or len(header) > 8 * 1024 * 1024 or header[:4] != b"icns" or struct.unpack(">I", header[4:8])[0] != len(header):
             fail("VALID_ICNS_ICON_REQUIRED")
     archs, minima, minimum = mach_metadata(source)
+    if launcher_source:
+        launcher_archs, launcher_minima, _ = mach_metadata(launcher_source)
+        if sorted(launcher_archs) != sorted(archs) or any(version_key(launcher_minima[a]) > version_key(minima[a]) for a in archs):
+            fail("LAUNCHER_ARCHITECTURE_OR_MINIMUM_OS_MISMATCH")
     out = new_output(args.output)
     stage = out / "build-evidence"
     stage.mkdir(mode=0o700)
@@ -180,10 +195,14 @@ def build(args):
     # ditto retains source xattrs including com.apple.quarantine, if present.
     run(["/usr/bin/ditto", "--rsrc", "--extattr", source, executable])
     executable.chmod(0o755)
+    launcher_target = app / "Contents/MacOS" / LAUNCHER
+    if launcher_source:
+        run(["/usr/bin/ditto", "--rsrc", "--extattr", launcher_source, launcher_target])
+        launcher_target.chmod(0o755)
     info = {
         "CFBundleDevelopmentRegion": "en", "CFBundleDisplayName": "HONG AI Environment",
         "CFBundleName": "HONG AI Environment", "CFBundleIdentifier": APP_ID,
-        "CFBundleExecutable": EXECUTABLE, "CFBundlePackageType": "APPL",
+        "CFBundleExecutable": LAUNCHER if launcher_source else EXECUTABLE, "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": args.version, "CFBundleVersion": args.version,
         "CFBundleIconFile": "HONGAI.icns", "LSMinimumSystemVersion": minimum,
         "LSBackgroundOnly": True, "NSHighResolutionCapable": True,
@@ -201,7 +220,9 @@ def build(args):
     for directory in [app] + [p for p in app.rglob("*") if p.is_dir()]:
         directory.chmod(0o755)
     for file in [p for p in app.rglob("*") if p.is_file()]:
-        file.chmod(0o755 if file == executable else 0o644)
+        file.chmod(0o755 if file == executable or launcher_source and file == launcher_target else 0o644)
+    if launcher_source:
+        run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", executable])
     # Ad-hoc integrity only; not a Developer ID, notarization, or Gatekeeper approval.
     run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", app])
     (app / "Contents/_CodeSignature").chmod(0o755)
@@ -261,6 +282,10 @@ def build(args):
         "scope": "PREPARATION_DIAGNOSTIC_FRONTEND", "createdUTC": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "buildHost": {"system": platform.system(), "release": platform.release(), "machine": platform.machine()},
         "runtimeInputSHA256": digest(source), "bundledRuntimeSHA256": digest(final_app / "Contents/MacOS" / EXECUTABLE),
+        "launcherEnabled": launcher_source is not None,
+        "launcherInputSHA256": digest(launcher_source) if launcher_source else None,
+        "bundledLauncherSHA256": digest(final_app / "Contents/MacOS" / LAUNCHER) if launcher_source else None,
+        "launchModel": "SHORT_LIVED_NATIVE_ENTRY_WITH_SEPARATE_WORKER" if launcher_source else "LEGACY_RESIDENT_EXECUTABLE",
         "appIconSHA256": digest(icon_target), "appIconSource": "SUPPLIED_ICNS" if icon_source else "GENERATED_RED_H_MARK",
         "architectures": sorted(archs), "minimumOSByArchitecture": minima, "minimumOS": minimum,
         "appName": APP_NAME, "appIdentifier": APP_ID, "packageIdentifier": PKG_ID,
@@ -282,10 +307,11 @@ def build(args):
 def verify_bundle(app, manifest):
     check_tree(app)
     actual = {p.relative_to(app).as_posix() for p in app.rglob("*") if p.is_file()}
-    if actual != ALLOWED_APP_FILES:
+    allowed = ALLOWED_APP_FILES | ({"Contents/MacOS/" + LAUNCHER} if manifest.get("launcherEnabled") else set())
+    if actual != allowed:
         fail("APP_PAYLOAD_ALLOWLIST_MISMATCH: " + repr(sorted(actual)))
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
-    expected = {"CFBundleIdentifier": APP_ID, "CFBundleExecutable": EXECUTABLE,
+    expected = {"CFBundleIdentifier": APP_ID, "CFBundleExecutable": LAUNCHER if manifest.get("launcherEnabled") else EXECUTABLE,
                 "CFBundleVersion": manifest["version"], "CFBundleShortVersionString": manifest["version"],
                 "LSMinimumSystemVersion": manifest["minimumOS"], "LSBackgroundOnly": True}
     if any(info.get(k) != v for k, v in expected.items()):
@@ -300,6 +326,13 @@ def verify_bundle(app, manifest):
     archs, minima, minimum = mach_metadata(binary)
     if sorted(archs) != manifest["architectures"] or minima != manifest["minimumOSByArchitecture"] or minimum != manifest["minimumOS"]:
         fail("APP_MACHO_METADATA_MISMATCH")
+    if manifest.get("launcherEnabled"):
+        launcher = app / "Contents/MacOS" / LAUNCHER
+        if digest(launcher) != manifest["bundledLauncherSHA256"] or stat.S_IMODE(launcher.stat().st_mode) != 0o755:
+            fail("APP_LAUNCHER_HASH_OR_MODE_MISMATCH")
+        launcher_archs, launcher_minima, _ = mach_metadata(launcher)
+        if sorted(launcher_archs) != manifest["architectures"] or any(version_key(launcher_minima[a]) > version_key(minima[a]) for a in archs):
+            fail("APP_LAUNCHER_ARCHITECTURE_MISMATCH")
     run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app])
     signature = run(["/usr/bin/codesign", "-d", "--verbose=4", app])
     if "Signature=adhoc" not in signature or "TeamIdentifier=not set" not in signature:
@@ -459,7 +492,9 @@ def ci_install(args):
     build(argparse.Namespace(runtime=str(base / APP_NAME / "Contents/MacOS" / EXECUTABLE),
                              sha256=manifest["bundledRuntimeSHA256"], version=next_version,
                              icon=str(base / APP_NAME / "Contents/Resources/HONGAI.icns"),
-                             output=str(upgrade_output)))
+                             output=str(upgrade_output),
+                             launcher=str(base / APP_NAME / "Contents/MacOS" / LAUNCHER) if manifest.get("launcherEnabled") else None,
+                             launcher_sha256=manifest.get("bundledLauncherSHA256")))
     upgrade_base, upgrade_manifest = load_manifest(upgrade_output / "installer-manifest.json")
     upgrade_log = run(["/usr/bin/sudo", "-n", "/usr/sbin/installer", "-pkg",
                        upgrade_base / upgrade_manifest["packageFile"], "-target", "/"])
@@ -499,6 +534,8 @@ def main():
     b.add_argument("--version", required=True, help="numeric X.Y.Z; increase for every new customer build")
     b.add_argument("--output", required=True, help="new absolute output directory; parent must exist")
     b.add_argument("--icon", help="optional absolute trusted branded .icns file; copied before final signing")
+    b.add_argument("--launcher", help="absolute tested Universal native launcher; required at 0.3.2+")
+    b.add_argument("--launcher-sha256", help="trusted native launcher SHA-256")
     b.set_defaults(action=build)
     v = commands.add_parser("verify")
     v.add_argument("--manifest", required=True)

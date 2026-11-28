@@ -170,6 +170,9 @@ func TestEnvironmentSettingsAreSealedAndOwnershipBound(t *testing.T) {
 }
 func mockEnvironmentOperations(launches *atomic.Int32, healthy bool) environmentOperations {
 	return environmentOperations{
+		coherence: func(context.Context) (coherenceReport, error) {
+			return evaluateCoherence(coherenceFixture(), "SYNTHETIC_TEST"), nil
+		},
 		inventory: func(context.Context) (EnvironmentInventory, error) {
 			return EnvironmentInventory{Platform: runtime.GOOS, Architecture: runtime.GOARCH, TimeZone: "America/Los_Angeles", Client: OfficialClient{Installed: true, Verified: true, ApplicationID: "SYNTHETIC_CLIENT"}}, nil
 		},

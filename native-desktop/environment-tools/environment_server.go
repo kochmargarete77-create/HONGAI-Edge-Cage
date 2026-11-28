@@ -32,6 +32,7 @@ type workbenchAddress struct {
 }
 type environmentOperations struct {
 	inventory func(context.Context) (EnvironmentInventory, error)
+	coherence func(context.Context) (coherenceReport, error)
 	probe     func(context.Context, EnvironmentSettings) (ProxyObservation, error)
 	launch    func(context.Context, OfficialClient) error
 	reveal    func(context.Context, string) error
@@ -44,6 +45,8 @@ type environmentServer struct {
 	lastCode                       string
 	configurationIssue             string
 	inventory                      *EnvironmentInventory
+	coherence                      *coherenceReport
+	coherenceStatus                string
 	probe                          *ProxyObservation
 	settings                       *EnvironmentSettings
 	ops                            environmentOperations
@@ -56,7 +59,12 @@ type environmentServer struct {
 
 func newEnvironmentServer(root, base, token string, ops environmentOperations) *environmentServer {
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &environmentServer{root: root, baseURL: base, token: token, instance: randomName(), ops: ops, lastCode: "READY_FOR_INVENTORY", ctx: ctx, cancel: cancel}
+	s := &environmentServer{root: root, baseURL: base, token: token, instance: randomName(), ops: ops, lastCode: "READY_FOR_INVENTORY", coherenceStatus: "NOT_RUN", ctx: ctx, cancel: cancel}
+	if previous, err := loadEnvironmentCoherence(root); err != nil {
+		s.coherenceStatus = "RESTORE_REVIEW"
+	} else if previous != nil {
+		s.coherence, s.coherenceStatus = previous, "PREVIOUS_SESSION"
+	}
 	if c, e := loadEnvironmentSettings(root); e == nil {
 		s.settings = &c
 	} else if _, statError := os.Lstat(filepath.Join(root, "environment-settings.sealed")); !os.IsNotExist(statError) {
@@ -199,6 +207,7 @@ func (s *environmentServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			value := *s.settings
 			cachedSettings = &value
 		}
+		cachedCoherence, cachedCoherenceStatus := s.coherence, s.coherenceStatus
 		s.busy = true
 		s.workers.Add(1)
 		s.mu.Unlock()
@@ -215,7 +224,7 @@ func (s *environmentServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return EnvironmentInventory{}, errors.New("INVENTORY_NOT_READY_REFRESH_FIRST")
 			}
 			return *cached, nil
-		}, environmentSupportOptions{SettingsCached: true, Settings: cachedSettings})
+		}, environmentSupportOptions{SettingsCached: true, Settings: cachedSettings, CoherenceCached: true, Coherence: cachedCoherence, CoherenceStatus: cachedCoherenceStatus})
 		if e != nil {
 			apiError(w, 409, safeEnvironmentCode(e))
 			return
@@ -237,7 +246,7 @@ func (s *environmentServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(report)
 	case r.URL.Path == "/api/status" && r.Method == "GET":
 		s.mu.Lock()
-		snapshot := map[string]any{"version": environmentVersion, "busy": s.busy, "operation": s.operation, "lastCode": s.lastCode, "configurationIssue": s.configurationIssue, "inventory": s.inventory, "probe": s.probe, "settings": s.settings, "capabilities": map[string]bool{"officialPackageIdentityPreserved": true, "hostNetworkMutation": false, "accountRequiredForPreparation": false, "hardwareSimulation": false, "nativeAllEgressEnforcement": false, "authenticatedBusinessAccepted": false, "fullEnvironmentAccepted": false}}
+		snapshot := map[string]any{"version": environmentVersion, "busy": s.busy, "operation": s.operation, "lastCode": s.lastCode, "configurationIssue": s.configurationIssue, "inventory": s.inventory, "probe": s.probe, "settings": s.settings, "realCoherence": s.coherence, "realCoherenceStatus": s.coherenceStatus, "capabilities": map[string]bool{"officialPackageIdentityPreserved": true, "hostNetworkMutation": false, "accountRequiredForPreparation": false, "realFactCoherenceCheck": true, "hardwareSimulation": false, "nativeAllEgressEnforcement": false, "authenticatedBusinessAccepted": false, "fullEnvironmentAccepted": false}}
 		s.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(snapshot)
 	case r.URL.Path == "/api/settings" && r.Method == "POST":
@@ -295,7 +304,7 @@ func (s *environmentServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 400, "ACTION_INVALID")
 			return
 		}
-		if input.Action != "inventory" && input.Action != "probe" && input.Action != "launch" {
+		if input.Action != "inventory" && input.Action != "probe" && input.Action != "launch" && input.Action != "coherence" {
 			apiError(w, 400, "ACTION_NOT_SUPPORTED")
 			return
 		}
@@ -332,7 +341,7 @@ func (s *environmentServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 func (s *environmentServer) startAction(action string) error {
-	if action != "inventory" && action != "probe" && action != "launch" {
+	if action != "inventory" && action != "probe" && action != "launch" && action != "coherence" {
 		return errors.New("ACTION_NOT_SUPPORTED")
 	}
 	s.mu.Lock()
@@ -345,7 +354,7 @@ func (s *environmentServer) startAction(action string) error {
 		return errors.New("OPERATION_ALREADY_RUNNING")
 	}
 	var cfg EnvironmentSettings
-	if action != "inventory" {
+	if action == "probe" || action == "launch" {
 		if s.settings == nil {
 			s.mu.Unlock()
 			return errors.New("APPROVED_CONFIGURATION_REQUIRED")
@@ -363,15 +372,44 @@ func (s *environmentServer) startAction(action string) error {
 	s.busy = true
 	s.operation = action
 	s.lastCode = "RUNNING"
+	if action == "coherence" {
+		s.coherenceStatus = "RUNNING"
+	}
 	s.workers.Add(1)
 	s.mu.Unlock()
 	go func() {
 		defer s.workers.Done()
-		ctx, cancel := context.WithTimeout(s.ctx, 65*time.Second)
+		duration := 65 * time.Second
+		if action == "coherence" {
+			duration = 85 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, duration)
 		defer cancel()
 		var e error
 		var inv *EnvironmentInventory
 		var probe *ProxyObservation
+		var coherence *coherenceReport
+		coherenceSaved := false
+		if action == "coherence" {
+			if s.ops.coherence == nil {
+				e = errors.New("COHERENCE_COLLECTOR_UNAVAILABLE")
+			} else {
+				var report coherenceReport
+				report, e = s.ops.coherence(ctx)
+				if e == nil && ctx.Err() != nil {
+					e = errors.New("COHERENCE_COLLECTION_CANCELLED")
+				}
+				if e == nil {
+					report, e = freezeEnvironmentCoherence(report)
+					if e == nil {
+						coherence = &report
+						coherenceSaved = saveEnvironmentCoherenceGated(s.root, report, func(commit func() error) error {
+							return s.commitCoherence(ctx, coherence, commit)
+						}) == nil
+					}
+				}
+			}
+		}
 		if action == "inventory" || action == "launch" {
 			var i EnvironmentInventory
 			i, e = s.ops.inventory(ctx)
@@ -405,6 +443,11 @@ func (s *environmentServer) startAction(action string) error {
 			switch action {
 			case "inventory":
 				code = "INVENTORY_COMPLETED_NO_ACCOUNT_READ"
+			case "coherence":
+				code = "COHERENCE_CHECK_COMPLETED"
+				if !coherenceSaved {
+					code = "COHERENCE_RECORD_SAVE_FAILED"
+				}
 			case "probe":
 				code = probe.Status
 			case "launch":
@@ -412,6 +455,25 @@ func (s *environmentServer) startAction(action string) error {
 			}
 		}
 		s.mu.Lock()
+		if action == "coherence" {
+			if coherenceSaved {
+				// A completed pointer commit precedes a later stop request. Keep
+				// cache, durable history and final status in agreement.
+				s.coherence, s.coherenceStatus = coherence, "COMPLETED"
+				code = "COHERENCE_CHECK_COMPLETED"
+			} else if ctx.Err() != nil || s.closing {
+				s.coherenceStatus = "CANCELLED"
+				code = "COHERENCE_COLLECTION_CANCELLED"
+			} else if e != nil || coherence == nil {
+				s.coherenceStatus = "FAILED"
+			} else {
+				s.coherence = coherence
+				s.coherenceStatus = "COMPLETED_UNSAVED"
+				if coherenceSaved {
+					s.coherenceStatus = "COMPLETED"
+				}
+			}
+		}
 		if inv != nil {
 			s.inventory = inv
 		}
@@ -428,6 +490,23 @@ func (s *environmentServer) startAction(action string) error {
 	}()
 	return nil
 }
+
+// Serialize the short durable-pointer commit with stop admission. If stop wins,
+// old history remains current; if commit wins, a subsequent stop cannot relabel
+// that saved record as cancelled. Record-file preparation stays outside mu.
+func (s *environmentServer) commitCoherence(ctx context.Context, report *coherenceReport, commit func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.ctx.Err() != nil || ctx.Err() != nil {
+		return errors.New("COHERENCE_COLLECTION_CANCELLED")
+	}
+	if err := commit(); err != nil {
+		return err
+	}
+	s.coherence, s.coherenceStatus = report, "COMPLETED"
+	return nil
+}
+
 func reuseEnvironmentWorkbench(root string, noBrowser bool) (bool, error) {
 	p := filepath.Join(root, "workbench-address.sealed")
 	b, e := readSmall(p)
@@ -490,7 +569,7 @@ func serveEnvironment(root string, noBrowser bool, duration time.Duration) error
 	defer listener.Close()
 	base := "http://" + listener.Addr().String()
 	token := randomName() + randomName()
-	s := newEnvironmentServer(root, base, token, environmentOperations{inventory: inventoryEnvironment, probe: probeEnvironmentProxy, launch: launchOfficialClient, reveal: revealEnvironmentDiagnostics})
+	s := newEnvironmentServer(root, base, token, environmentOperations{inventory: inventoryEnvironment, coherence: collectRealCoherenceReport, probe: probeEnvironmentProxy, launch: launchOfficialClient, reveal: revealEnvironmentDiagnostics})
 	defer func() {
 		s.markClosing()
 		done := make(chan struct{})

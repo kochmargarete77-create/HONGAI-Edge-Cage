@@ -14,12 +14,17 @@ const watchdog=setTimeout(()=>{fs.writeFileSync(path.join(out,'ui-failure.json')
  const {targetId}=await call('Target.createTarget',{url:'about:blank'}),{sessionId}=await call('Target.attachToTarget',{targetId,flatten:true});const c=(m,p={})=>call(m,p,sessionId);const ev=async expression=>(await c('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true})).result.value;
  await c('Page.enable');await c('Runtime.enable');await c('Emulation.setDeviceMetricsOverride',{width:1280,height:960,deviceScaleFactor:1,mobile:false});await c('Page.navigate',{url});
  async function until(expr){for(let i=0;i<80;i++){if(await ev(expr))return;await sleep(100)}throw Error('UI_EXPECTATION_TIMEOUT')}
- await until('document.readyState==="complete" && document.getElementById("settings")!==null');phase='SAVE_SETTINGS';
+ await until('document.readyState==="complete" && document.getElementById("settings")!==null');phase='COHERENCE_WITHOUT_SETTINGS';
+ await until('state && !state.busy');await ev('document.getElementById("coherence").click()');
+ await until('state && state.realCoherenceStatus==="COMPLETED" && !document.getElementById("coherence-results").classList.contains("hidden")');
+ if(!await ev('document.getElementById("coherence-source").textContent.includes("合成测试样例") && document.getElementById("coherence-pass").textContent==="8" && document.getElementById("coherence-relations").children.length===8 && document.getElementById("coherence-uncovered").children.length===4 && state.settings===null'))throw Error('COHERENCE_INDEPENDENT_SCOPE_FAILED');
+ phase='COHERENCE_SCREENSHOT';await ev('window.scrollTo(0,0)');const coherenceShot=await c('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});fs.writeFileSync(path.join(out,'ui-coherence.png'),Buffer.from(coherenceShot.data,'base64'));
+ phase='SAVE_SETTINGS';
  await ev(`(()=>{document.getElementById('proxy').value='http://127.0.0.1:17896';document.getElementById('exit').value='198.51.100.45';document.getElementById('assessment').checked=true;document.getElementById('settings').requestSubmit();})()`);
  await until('document.getElementById("configuration").classList.contains("hidden")');
  phase='PROXY_FIXTURE';await ev('document.getElementById("probe").click()');await until('document.getElementById("proxy-state").textContent==="回显符合工单"');
  await ev('document.getElementById("launch").click()');await until('document.getElementById("message").textContent.includes("账号登录和业务验证")');
- const report={scope:'SYNTHETIC_UI_NO_ACCOUNT_NO_OFFICIAL_CLIENT_LAUNCH',settingsSaved:true,proxyFixtureFlow:true,activationFixtureFlow:true,desktopFits:await ev('document.documentElement.scrollWidth<=innerWidth')};
+ const report={scope:'SYNTHETIC_UI_NO_ACCOUNT_NO_OFFICIAL_CLIENT_LAUNCH',coherenceBeforeSettings:true,coherenceNativeRecordSaved:true,coherenceScopeVisible:true,settingsSaved:true,proxyFixtureFlow:true,activationFixtureFlow:true,desktopFits:await ev('document.documentElement.scrollWidth<=innerWidth')};
  phase='SUPPORT_NATIVE_SAVE';
  phase='SUPPORT_USER_CLICK';await ev('document.getElementById("support").scrollIntoView({block:"center"})');const point=await ev('(()=>{const r=document.getElementById("support").getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()');await c('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});await c('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});
  phase='SUPPORT_NATIVE_FILE';await until('lastSupportExport && lastSupportExport.status==="DIAGNOSTIC_SAVED" && document.getElementById("support-location").textContent.includes("诊断单已保存")');

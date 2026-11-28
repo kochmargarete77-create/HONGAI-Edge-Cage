@@ -1,3 +1,5 @@
+//go:build !coherence_only
+
 package main
 
 import (
@@ -10,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -19,6 +22,9 @@ const version = "0.1.1-tools-preview"
 var buildID = "development"
 
 func execute(args []string) error {
+	if len(args) > 0 && args[0] == "coherence" {
+		return executeCoherence(args[1:])
+	}
 	if len(args) > 0 && args[0] == "environment" {
 		return executeEnvironment(args[1:])
 	}
@@ -102,6 +108,29 @@ func execute(args []string) error {
 }
 func main() {
 	args := os.Args[1:]
+	macInteractive := runtime.GOOS == "darwin" && filepath.Base(os.Args[0]) == "hongai-environment" && len(args) >= 2 && args[0] == "environment" && (args[1] == "open" || args[1] == "use")
+	for _, arg := range args {
+		if arg == "--no-browser" {
+			macInteractive = false
+		}
+	}
+	portableInvocation := len(args) == 0 && strings.HasPrefix(strings.ToLower(filepath.Base(os.Args[0])), "hongai-environment-portable")
+	if portableInvocation {
+		self, err := os.Executable()
+		if err != nil {
+			presentEnvironmentFailure("ENVIRONMENT_EXECUTABLE_PATH_UNAVAILABLE")
+			os.Exit(2)
+		}
+		args = []string{"environment", "open", "--root", filepath.Join(filepath.Dir(self), "HONGAI-Workbench-Data")}
+	}
+	if len(args) == 0 && strings.HasPrefix(strings.ToLower(filepath.Base(os.Args[0])), "hongai-coherence") {
+		self, err := os.Executable()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "COHERENCE_EXECUTABLE_PATH_UNAVAILABLE")
+			os.Exit(2)
+		}
+		args = []string{"coherence", "--output", filepath.Join(filepath.Dir(self), "HONGAI-Coherence-Reports"), "--open"}
+	}
 	desktopInvocation := len(args) == 0 && strings.HasPrefix(strings.ToLower(filepath.Base(os.Args[0])), "hongai-environment")
 	if desktopInvocation {
 		args = []string{"environment", "use"}
@@ -112,7 +141,7 @@ func main() {
 			code = "OPERATION_FAILED_NO_RAW_DETAILS_EXPORTED"
 		}
 		fmt.Fprintln(os.Stderr, code)
-		if desktopInvocation {
+		if desktopInvocation || portableInvocation || macInteractive {
 			presentEnvironmentFailure(code)
 		}
 		os.Exit(2)

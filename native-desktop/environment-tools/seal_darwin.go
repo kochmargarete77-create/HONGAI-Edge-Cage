@@ -25,7 +25,8 @@ func keychainKey(root string, create bool) ([]byte, error) {
 	defer cancel()
 	account := keychainAccount(root)
 	c := exec.CommandContext(ctx, "/usr/bin/security", "find-generic-password", "-a", account, "-s", "com.hongai.environment.mcp-privacy", "-w")
-	if out, e := c.Output(); e == nil {
+	out, lookupError := c.Output()
+	if lookupError == nil {
 		key, e := base64.StdEncoding.DecodeString(strings.TrimSpace(string(out)))
 		if e == nil && len(key) == 32 {
 			return key, nil
@@ -34,6 +35,12 @@ func keychainKey(root string, create bool) ([]byte, error) {
 	}
 	if ctx.Err() != nil {
 		return nil, errors.New("KEYCHAIN_ACCESS_TIMED_OUT")
+	}
+	// security exits with errSecItemNotFound's low byte (44). A locked,
+	// cancelled or denied lookup must never authorize creating a replacement
+	// key: the existing ciphertext must remain bound to the original key.
+	if !keychainLookupWasNotFound(lookupError) {
+		return nil, errors.New("KEYCHAIN_ACCESS_NOT_AUTHORIZED_OR_UNAVAILABLE")
 	}
 	if !create {
 		return nil, errors.New("KEYCHAIN_KEY_UNAVAILABLE")
@@ -54,6 +61,11 @@ func keychainKey(root string, create bool) ([]byte, error) {
 		return nil, errors.New("KEYCHAIN_CONFIRM_FAILED")
 	}
 	return key, nil
+}
+
+func keychainLookupWasNotFound(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == 44
 }
 func platformSeal(data []byte, root string) ([]byte, error) {
 	key, e := keychainKey(root, true)

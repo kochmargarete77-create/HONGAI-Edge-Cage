@@ -53,7 +53,7 @@ func TestEnvironmentBrowserConfigurationAndDailyEntryFlow(t *testing.T) {
 		if e := os.MkdirAll(dir, 0700); e != nil {
 			t.Fatal(e)
 		}
-		for _, name := range []string{"ui-desktop.png", "ui-narrow.png", "ui-smoke-result.json"} {
+		for _, name := range []string{"ui-desktop.png", "ui-coherence.png", "ui-narrow.png", "ui-smoke-result.json"} {
 			b, e := os.ReadFile(filepath.Join(outDir, name))
 			if e != nil {
 				t.Fatal(e)
