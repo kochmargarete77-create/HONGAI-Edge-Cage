@@ -2,7 +2,7 @@ name: Official signed Desktop static inspector capability
 on:
   push:
     branches: [native-desktop-development]
-    paths: ['native-desktop/environment-inspection-audit/**', '.github/workflows/environment-inspection-audit.yml']
+    paths: ['native-desktop/environment-inspection-audit/audit_macos_fuses.py', 'native-desktop/environment-inspection-audit/electron_fuses.py', 'native-desktop/environment-inspection-audit/test_electron_fuses.py', 'native-desktop/environment-inspection-audit/permissions_preflight.m', '.github/workflows/environment-inspection-audit.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,7 +23,9 @@ jobs:
           set -euo pipefail
           export TMPDIR="$RUNNER_TEMP/hongai-inspection-tmp/"
           mkdir -p "$TMPDIR" dist
-          python3 -m unittest discover -s . -p 'test_*.py' -v > dist/static-parser-tests.txt 2>&1
+          /usr/bin/clang -Wall -Wextra -Werror -framework ApplicationServices -framework CoreGraphics permissions_preflight.m -o "$RUNNER_TEMP/hongai-permissions-preflight"
+          "$RUNNER_TEMP/hongai-permissions-preflight" > dist/mac-permission-preflight.json
+          python3 -m unittest -v test_electron_fuses test_extract_windows_main > dist/static-parser-tests.txt 2>&1
           official="$(mktemp -d "$RUNNER_TEMP/hongai-official-inspector-XXXXXX")"
           python3 ../environment-capabilities/fetch_official.py --platform mac --directory "$official" > dist/official-source.json
           python3 -c 'import hashlib,sys; expected="800806556cacece6bdacbb9f3aef1849a9ed8d6fc2ee0eb2ed881a098d094eab"; actual=hashlib.file_digest(open(sys.argv[1],"rb"),"sha256").hexdigest(); assert actual==expected,"MATCHED_ORIGINAL_PACKAGE_REQUIRED"' "$official/Claude.zip"

@@ -33,3 +33,18 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
 ```
 
 合成 Mach-O、wire、签名响应与 symlink 解析测试只在本目录 `tmp` 内工作，不执行 codesign、Claude 或网络请求。合成通过不算官方包真实证据。CI 应同时保存原始审计 JSON及原生运行平台，不应把缺测改成“开关关闭”或“能力不存在”。
+
+## 当前 CI broker 的被动权限前检
+
+`permissions_preflight.m` 仅在一次性 GitHub-hosted Mac CI 内编译运行，使用现成 Apple clang/SDK；不下载安装 Xcode，不在本机或客户账户运行。无参数调用，固定 JSON schema `hongai.macos-permission-preflight.v1`。仅调用 `AXIsProcessTrusted`、`CGPreflightPostEventAccess`、`CGPreflightScreenCaptureAccess`，分别输出当前可执行进程的三个权限布尔值。权限为 false 仍属于已观察结果，不是缺测或程序失败。
+
+```sh
+/usr/bin/clang -Wall -Wextra -Werror \
+  -framework ApplicationServices -framework CoreGraphics \
+  native-inspection-audit/permissions_preflight.m -o "$RUNNER_TEMP/permissions-preflight"
+"$RUNNER_TEMP/permissions-preflight" > "$RUNNER_TEMP/permissions-preflight.json"
+```
+
+不会调用 Request 授权 API、显示授权提示、读写 TCC、创建或发送事件、捕获屏幕、启动 Claude、读取用户资料。固定 `promptRequested=false`、`noEventsSent/noClientLaunch/noProfileRead=true`，拒绝非指定 CI 上下文。这里的 CI 环境检查只是防误运行约束，不是运行器身份的密码学证明。
+
+**结果只属于这个独立的 CI broker**，不能表示客户 GPT、Terminal、其他自动化程序或官方应用具有相同权限；切换可执行文件/签名后需要各自核实。辅助功能和事件权限仅为后续公开 GUI 交互候选的已知门槛，不证明按键、菜单或 DevTools 已可操作。屏幕捕获单列观察，不要求三项全开，更不会因为它为 false 就排除不需要捕屏的事件候选。该程序不尝试下一步交互。
