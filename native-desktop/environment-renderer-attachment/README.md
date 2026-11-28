@@ -74,3 +74,37 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
 ```
 
 所有单元测试仅使用固定进程/端口文本和临时普通文件，明确不启动 Claude。Windows 本机可跑这些纯测试；本地命令会在启动前被 CI 门槛拒绝。实际能力是否存在只能由四类原生 Mac CI 的官方应用启动结果确认。
+
+## Windows 独立正常启动基线
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -File native-renderer-attachment/windows_ci_probe.ps1 -StartupBaseline -SessionDirectory "$env:RUNNER_TEMP\new-baseline-session"
+```
+
+仅适用于一次性 GitHub-hosted Windows CI。此显式模式使用同一已验签注册包的公开
+AppModel 激活，`arguments` 为明确空字符串；不选端口、不带调试开关、不读 CDP，
+也不读取根进程 argv。已知默认资料在启动前必须不存在；新默认资料允许正常创建，
+不读内容、不删除。既有交互客户端/未知同包进程仍拒绝，只有按实际 manifest、SCM
+PID 关联和签名共同确认的非交互服务可保持运行，永不纳入 probe owner 或清理名单。
+
+返回的新官方 root PID 必须通过映像/包身份/签名/创建时间检查，并持有同一 PID 的
+限查询同步句柄。以该句柄的等待状态确认至少30秒存活；不换 PID、不把 broker 或
+服务进程当官方交互进程。早退明确报 `OFFICIAL_BASELINE_PROCESS_EXITED`，自然退出码
+保存在 `windows-official-process-lifetime.json`；259 也根据句柄等待状态区分，不误当存活。
+
+完整观察后 ready 为：
+
+```json
+{"type":"ready","startupBaselineOnly":true,"signatureVerified":true,"pid":123,"startupObservedSeconds":30,"stableOfficialProcessObserved":true,"loopbackListenerVerified":false}
+```
+
+该 ready 只证明所选同一官方进程的30秒存活，不证明 UI、登录、MCP、网络或环境模型
+消费。随后仍须 stop/EOF 和精确清理；不应在收到 ready 后直接杀 helper。默认控制
+总时限仍为120秒、最大180秒；基线模式要求至少35秒预算。终态标注 baseline 与实际
+完成秒数，未完成时为0。正常基线和原调试端口模式应分别使用全新 CI job、同一官方包
+SHA，不能清理资料后在同一用户上拼成配对结果。未加 `-StartupBaseline` 的原模式仍只
+使用单个公开调试端口参数，维持原有所有权/回环门槛。
+
+Windows 的 `windows_lifetime_fixture.ps1 -ApprovedTestRoot <明确测试目录>` 仅运行
+自有短命 PowerShell 子进程，验证句柄存活/自然退出码、未知状态、基线拒绝条件与
+基线不读取调试参数。它不启动 Claude；不能用该 fixture 证明官方30秒基线已通过。

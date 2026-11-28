@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$SessionDirectory,
-    [ValidateRange(10, 180)][int]$TimeoutSeconds = 120
+    [ValidateRange(10, 180)][int]$TimeoutSeconds = 120,
+    [switch]$StartupBaseline
 )
 
 # Disposable GitHub-hosted CI only. Do not run this against a customer machine.
@@ -23,6 +24,7 @@ $packageRoot = $null
 $rootPid = [uint32]0
 $controlStarted = $false
 $ready = $false
+$startupObservedSeconds = 0
 $failureCode = $null
 $existingProcessSummary = $null
 $startupExperiment = $null
@@ -48,6 +50,7 @@ $stageFallbacks = @{
     DEBUG_PORT_WAIT='WINDOWS_CI_DEBUG_PORT_WAIT_FAILED'; DEBUG_PORT_READ='WINDOWS_CI_DEBUG_PORT_READ_FAILED'
     DEBUG_LISTENER_VERIFY='WINDOWS_CI_DEBUG_LISTENER_VERIFY_FAILED'; ISOLATED_ARGUMENT_VERIFY='WINDOWS_CI_ISOLATED_ARGUMENT_VERIFY_FAILED'
     READY='WINDOWS_CI_READY_EMIT_FAILED'; CONTROL_WAIT='WINDOWS_CI_CONTROL_WAIT_FAILED'; CLEANUP='WINDOWS_CI_CLEANUP_FAILED'
+    BASELINE_OBSERVE='WINDOWS_CI_BASELINE_OBSERVATION_FAILED'
 }
 # Only these fixed source-defined symbols may leave the process. In particular,
 # never export MethodInvocationException.Message: it can embed paths/arguments.
@@ -64,7 +67,8 @@ $knownFailureCodes = @(
     'DEBUG_LISTENER_NOT_OWNED_BY_THIS_RUN','DEBUG_LISTENER_PID_REUSED','DEBUG_LISTENER_MULTIPLE_OWNERS','OFFICIAL_PROCESS_DID_NOT_RETAIN_ISOLATED_FLAGS',
     'OFFICIAL_DEBUG_FLAGS_OR_PROFILE_NOT_AVAILABLE','APPMODEL_COM_INITIALIZATION_FAILED','APPMODEL_MANAGER_UNAVAILABLE','APPMODEL_ACTIVATION_FAILED',
     'PROCESS_NOT_RUNNING','PROCESS_IMAGE_UNAVAILABLE','PROCESS_PACKAGE_UNAVAILABLE','PROCESS_TIME_UNAVAILABLE','PROCESS_HANDLE_UNAVAILABLE','COMMAND_LINE_UNAVAILABLE',
-    'LIFETIME_HANDLE_IDENTITY_MISMATCH'
+    'LIFETIME_HANDLE_IDENTITY_MISMATCH','OFFICIAL_BASELINE_TIMEOUT_BUDGET_INSUFFICIENT','OFFICIAL_BASELINE_PROCESS_HANDLE_REQUIRED',
+    'OFFICIAL_BASELINE_PROCESS_IDENTITY_MISMATCH','OFFICIAL_BASELINE_PROCESS_LIVENESS_UNKNOWN','OFFICIAL_BASELINE_PROCESS_EXITED'
 )
 
 function Set-ProbeStage([string]$Value) {
@@ -169,6 +173,7 @@ function Update-OwnedProcesses {
 
 function Get-RootExactPortFlagObservation {
     $result=@{known=$false;present=$null}
+    if ($StartupBaseline) { return $result }
     if ($null -eq $rootLifetimeWatch -or -not $rootLifetimeIdentityVerified) { return $result }
     try {
         $state=$rootLifetimeWatch.Sample()
@@ -184,6 +189,14 @@ function Get-RootExactPortFlagObservation {
     } catch { }
     finally { $record=$null }
     return $result
+}
+
+function Assert-StartupBaselineProcess([object]$Watch,[uint32]$ExpectedPid,[long]$ExpectedCreated) {
+    if ($null -eq $Watch) { Reject 'OFFICIAL_BASELINE_PROCESS_HANDLE_REQUIRED' }
+    if ($Watch.Pid -ne $ExpectedPid -or $Watch.Created -ne $ExpectedCreated) { Reject 'OFFICIAL_BASELINE_PROCESS_IDENTITY_MISMATCH' }
+    $state=$Watch.Sample()
+    if (-not $state.AliveKnown) { Reject 'OFFICIAL_BASELINE_PROCESS_LIVENESS_UNKNOWN' }
+    if (-not $state.Alive) { Reject 'OFFICIAL_BASELINE_PROCESS_EXITED' }
 }
 
 function Get-LifetimeSnapshot([bool]$IncludeFlag) {
@@ -229,7 +242,9 @@ function Save-OfficialProcessLifetime([hashtable]$BeforeCleanup,[hashtable]$Afte
         $evidenceRoot=[IO.Path]::GetFullPath($env:HONGAI_RENDERER_EVIDENCE)
         if (-not [string]::Equals($evidenceRoot,[IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'dist')),[StringComparison]::OrdinalIgnoreCase)) { return }
         Assert-PlainDirectory $evidenceRoot
-        $report=@{schema='hongai.windows-official-process-lifetime.v1';scope='ACTIVATION_RETURNED_PID_ONLY';activationReturnedPid=($rootPid -ne 0);handleAttempted=$rootLifetimeHandleAttempted;handleHeld=($null -ne $rootLifetimeWatch);identityVerified=$rootLifetimeIdentityVerified;samples=$lifetimeSamples;finalBeforeCleanup=$BeforeCleanup;afterOwnedCleanup=$AfterCleanup;probeTerminatedOwnedCount=$Terminated;failureCode=$failureCode;argvScope='ROOT_COMMAND_LINE_ONLY_NOT_ACTIVATION_CALLBACK';descendantScope='OBSERVED_VERIFIED_DESCENDANTS_NOT_EXHAUSTIVE';rawCommandLineSaved=$false;existingServicesTouched=$false}
+        $argvScope='ROOT_COMMAND_LINE_ONLY_NOT_ACTIVATION_CALLBACK'
+        if ($StartupBaseline) { $argvScope='NOT_REQUESTED_NORMAL_STARTUP_BASELINE' }
+        $report=@{schema='hongai.windows-official-process-lifetime.v1';scope='ACTIVATION_RETURNED_PID_ONLY';activationReturnedPid=($rootPid -ne 0);handleAttempted=$rootLifetimeHandleAttempted;handleHeld=($null -ne $rootLifetimeWatch);identityVerified=$rootLifetimeIdentityVerified;startupBaselineOnly=[bool]$StartupBaseline;startupObservedSeconds=$startupObservedSeconds;samples=$lifetimeSamples;finalBeforeCleanup=$BeforeCleanup;afterOwnedCleanup=$AfterCleanup;probeTerminatedOwnedCount=$Terminated;failureCode=$failureCode;argvScope=$argvScope;descendantScope='OBSERVED_VERIFIED_DESCENDANTS_NOT_EXHAUSTIVE';rawCommandLineSaved=$false;existingServicesTouched=$false}
         $bytes=(New-Object Text.UTF8Encoding($false)).GetBytes(($report|ConvertTo-Json -Depth 8)+[Environment]::NewLine)
         $stream=[IO.File]::Open((Join-Path $evidenceRoot 'windows-official-process-lifetime.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
         try { $stream.Write($bytes,0,$bytes.Length);$stream.Flush() } finally { $stream.Dispose() }
@@ -380,6 +395,7 @@ function Save-StartupExperiment([hashtable]$Report) {
 try {
     # A customer must never reach Add-Type/activation by invoking this helper.
     if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or [string]::IsNullOrEmpty($env:RUNNER_TEMP)) { Reject 'CI_ONLY_GITHUB_HOSTED_WINDOWS_REQUIRED' }
+    if ($StartupBaseline -and $TimeoutSeconds -lt 35) { Reject 'OFFICIAL_BASELINE_TIMEOUT_BUDGET_INSUFFICIENT' }
     Set-ProbeStage 'POWERSHELL_MODULE_COMPATIBILITY'
     $env:PSModulePath = (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\Modules') + ';' + (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules')
     Import-Module -Name (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -Force -ErrorAction Stop | Out-Null
@@ -554,30 +570,60 @@ namespace HongaiRendererCi {
     [HongaiRendererCi.Native]::BeginControl()
     $controlStarted = $true
     Assert-NotStopped
-    Set-ProbeStage 'PORT_PREFLIGHT'
-    $port=Get-FreshProbePort
     foreach ($candidate in $defaults) { if (Test-Path -LiteralPath $candidate) { Reject 'DEFAULT_PROFILE_PRESENT_NO_PROBE' } }
-    if (@(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue).Count -ne 0) { Reject 'DEBUG_PORT_ALREADY_LISTENING_BEFORE_ACTIVATION' }
-    $startupExperiment=@{schema='hongai.windows-fresh-ci-renderer-experiment.v1';profileMode=$profileMode;profileIsolationVerified=$false;freshCiProfileVerified=$true;disposableCiOnly=$true;beforeProfileEmptyVerified=$true;knownDefaultProfileCandidatesCount=$defaults.Count;portUnusedBeforeActivation=$true;debugPort=$port;allowedExistingServicesCount=$allowedExistingServicesCount;existingServicesTouched=$false}
+    if ($StartupBaseline) {
+        $port=$null
+        $arguments=''
+        $startupExperiment=@{schema='hongai.windows-normal-startup-baseline-plan.v1';startupBaselineOnly=$true;debugArgumentsRequested=$false;portAllocated=$false;profileMode=$profileMode;profileIsolationVerified=$false;freshCiProfileVerified=$true;disposableCiOnly=$true;beforeProfileEmptyVerified=$true;knownDefaultProfileCandidatesCount=$defaults.Count;allowedExistingServicesCount=$allowedExistingServicesCount;existingServicesTouched=$false}
+    } else {
+        Set-ProbeStage 'PORT_PREFLIGHT'
+        $port=Get-FreshProbePort
+        if (@(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue).Count -ne 0) { Reject 'DEBUG_PORT_ALREADY_LISTENING_BEFORE_ACTIVATION' }
+        $startupExperiment=@{schema='hongai.windows-fresh-ci-renderer-experiment.v1';profileMode=$profileMode;profileIsolationVerified=$false;freshCiProfileVerified=$true;disposableCiOnly=$true;beforeProfileEmptyVerified=$true;knownDefaultProfileCandidatesCount=$defaults.Count;portUnusedBeforeActivation=$true;debugPort=$port;allowedExistingServicesCount=$allowedExistingServicesCount;existingServicesTouched=$false}
+        # Existing debug-port mode retains its single documented switch.
+        $arguments = '--remote-debugging-port=' + $port
+    }
+    foreach ($candidate in $defaults) { if (Test-Path -LiteralPath $candidate) { Reject 'DEFAULT_PROFILE_PRESENT_NO_PROBE' } }
     Save-StartupExperiment $startupExperiment
-    # Only Electron's documented debug-port switch is supplied. No alternate
-    # profile, address switch, private port file or argv heuristic is required.
-    $arguments = '--remote-debugging-port=' + $port
     Set-ProbeStage 'APPMODEL_ACTIVATION'
     $rootPid = [HongaiRendererCi.Native]::Activate(($family + '!' + [string]$app.Id), $arguments)
     $rootLifetimeClock=[Diagnostics.Stopwatch]::StartNew()
     $rootLifetimeHandleAttempted=$true
     try { $rootLifetimeWatch=[HongaiRendererCi.Native]::BeginLifetime($rootPid) } catch { }
     Set-ProbeStage 'ACTIVATED_PROCESS_VERIFY'
-    $rootFact = Get-VerifiedFact $rootPid
+    try { $rootFact = Get-VerifiedFact $rootPid }
+    catch {
+        if ($StartupBaseline -and $null -ne $rootLifetimeWatch) {
+            $earlyState=$rootLifetimeWatch.Sample()
+            if ($earlyState.AliveKnown -and -not $earlyState.Alive) { Reject 'OFFICIAL_BASELINE_PROCESS_EXITED' }
+        }
+        throw
+    }
     if (Test-ExcludedExistingService $rootFact) { Reject 'ACTIVATION_RETURNED_EXISTING_SERVICE' }
     if ($rootFact.Created -lt $started.ToFileTimeUtc()) { Reject 'ACTIVATION_RETURNED_EXISTING_PROCESS' }
     if ($null -ne $rootLifetimeWatch -and $rootLifetimeWatch.Created -ne $rootFact.Created) { Reject 'LIFETIME_HANDLE_IDENTITY_MISMATCH' }
     $rootLifetimeIdentityVerified=$true
     $owned[$rootPid] = $rootFact
     $ownedLiveness[$rootPid]=@{known=$true;alive=$true}
-    $startupDeadline = [Math]::Min(45, $TimeoutSeconds - 2)
-    while ($clock.Elapsed.TotalSeconds -lt $startupDeadline) {
+    if ($StartupBaseline) {
+        Set-ProbeStage 'BASELINE_OBSERVE'
+        while ($rootLifetimeClock.Elapsed.TotalSeconds -lt 30) {
+            Assert-NotStopped
+            Assert-StartupBaselineProcess $rootLifetimeWatch $rootPid $rootFact.Created
+            Update-OwnedProcesses
+            Record-DueLifetimeSamples
+            Start-Sleep -Milliseconds 200
+        }
+        Assert-NotStopped
+        Assert-StartupBaselineProcess $rootLifetimeWatch $rootPid $rootFact.Created
+        Record-DueLifetimeSamples
+        $startupObservedSeconds=30
+        $ready=$true
+        Set-ProbeStage 'READY'
+        Write-Probe @{type='ready';startupBaselineOnly=$true;signatureVerified=$true;pid=$rootPid;startupObservedSeconds=30;stableOfficialProcessObserved=$true;loopbackListenerVerified=$false;allowedExistingServicesCount=$allowedExistingServicesCount}
+    } else {
+      $startupDeadline = [Math]::Min(45, $TimeoutSeconds - 2)
+      while ($clock.Elapsed.TotalSeconds -lt $startupDeadline) {
         Set-ProbeStage 'DEBUG_PORT_WAIT'
         Assert-NotStopped
         Update-OwnedProcesses
@@ -592,8 +638,9 @@ namespace HongaiRendererCi {
             break
         }
         Start-Sleep -Milliseconds 200
+      }
+      if (-not $ready) { Reject 'OFFICIAL_DEBUG_FLAGS_OR_PROFILE_NOT_AVAILABLE' }
     }
-    if (-not $ready) { Reject 'OFFICIAL_DEBUG_FLAGS_OR_PROFILE_NOT_AVAILABLE' }
     Set-ProbeStage 'CONTROL_WAIT'
     while ($true) {
         if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) { Reject 'WINDOWS_RENDERER_PROBE_TIMEOUT' }
@@ -605,6 +652,16 @@ namespace HongaiRendererCi {
 } catch {
     $failureCode = Get-ProbeFailureCode $_
     $errorEvent=@{type='error';stage=$probeStage;code=$failureCode}
+    if ($StartupBaseline) {
+        $errorEvent.startupBaselineOnly=$true
+        $errorEvent.startupMethod='PUBLIC_WINDOWS_APPMODEL'
+        if ($null -ne $rootLifetimeWatch) {
+            $state=$rootLifetimeWatch.Sample()
+            $exitCode=$null
+            if ($state.ExitCodeKnown) { $exitCode=[long]$state.ExitCode }
+            $errorEvent.processExit=@{observed=$state.ExitCodeKnown;terminationObserved=($state.AliveKnown -and -not $state.Alive);exitCode=$exitCode;signalNumber=$null;signalName=$null;exitStatusSource='HELD_WINDOWS_PROCESS_HANDLE'}
+        }
+    }
     if ($null -ne $existingProcessSummary) { $errorEvent.existingProcessSummary=$existingProcessSummary }
     if ($null -ne $startupExperiment) { $errorEvent.startupExperiment=$startupExperiment }
     Write-Probe $errorEvent
@@ -638,6 +695,8 @@ namespace HongaiRendererCi {
     $afterCleanup=Get-LifetimeSnapshot $false
     Save-OfficialProcessLifetime $beforeCleanup $afterCleanup $terminated
     if ($null -ne $rootLifetimeWatch) { $rootLifetimeWatch.Dispose() }
-    Write-Probe @{type='finished';terminated=$terminated;cleanupVerified=$cleanupVerified;allowedExistingServicesCount=$allowedExistingServicesCount}
+    $finishedEvent=@{type='finished';terminated=$terminated;cleanupVerified=$cleanupVerified;allowedExistingServicesCount=$allowedExistingServicesCount}
+    if ($StartupBaseline) { $finishedEvent.startupBaselineOnly=$true;$finishedEvent.startupObservedSeconds=$startupObservedSeconds }
+    Write-Probe $finishedEvent
 }
 if ($null -ne $failureCode) { exit 3 }

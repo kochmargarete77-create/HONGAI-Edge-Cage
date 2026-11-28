@@ -1,0 +1,41 @@
+name: Official signed Desktop static inspector capability
+on:
+  push:
+    branches: [native-desktop-development]
+    paths: ['native-desktop/environment-inspection-audit/**', '.github/workflows/environment-inspection-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac-static-fuses:
+    runs-on: macos-15
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: native-desktop/environment-inspection-audit
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Verify original package and inspect static capability only
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TMPDIR="$RUNNER_TEMP/hongai-inspection-tmp/"
+          mkdir -p "$TMPDIR" dist
+          python3 -m unittest discover -s . -p 'test_*.py' -v > dist/static-parser-tests.txt 2>&1
+          official="$(mktemp -d "$RUNNER_TEMP/hongai-official-inspector-XXXXXX")"
+          python3 ../environment-capabilities/fetch_official.py --platform mac --directory "$official" > dist/official-source.json
+          python3 -c 'import hashlib,sys; expected="800806556cacece6bdacbb9f3aef1849a9ed8d6fc2ee0eb2ed881a098d094eab"; actual=hashlib.file_digest(open(sys.argv[1],"rb"),"sha256").hexdigest(); assert actual==expected,"MATCHED_ORIGINAL_PACKAGE_REQUIRED"' "$official/Claude.zip"
+          python3 ../environment-capabilities/validate_mac_archive.py "$official/Claude.zip" > dist/archive-preflight.json
+          expanded="$(mktemp -d "$official/expanded-XXXXXX")"
+          ditto -x -k "$official/Claude.zip" "$expanded"
+          python3 audit_macos_fuses.py "$expanded/Claude.app" > dist/official-mac-fuses.json
+      - name: Upload bounded static metadata
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: official-static-inspector-macos-15
+          path: |
+            native-desktop/environment-inspection-audit/dist/*.json
+            native-desktop/environment-inspection-audit/dist/*tests.txt

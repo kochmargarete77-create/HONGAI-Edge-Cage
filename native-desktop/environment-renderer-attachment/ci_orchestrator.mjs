@@ -15,13 +15,13 @@ const symbolic = value => /^[A-Z0-9_]{1,100}$/.test(value??'')?value:'CI_PROBE_F
 async function main(){
   if(process.env.GITHUB_ACTIONS!=='true'||process.env.RUNNER_ENVIRONMENT!=='github-hosted'||!process.env.HONGAI_RENDERER_EVIDENCE)throw Error('DISPOSABLE_NATIVE_CI_ONLY');
   if(process.env.HONGAI_RENDERER_STARTUP_MODE&&!['NORMAL_NO_ARGUMENT_BASELINE','PUBLIC_CDP_PROBE'].includes(process.env.HONGAI_RENDERER_STARTUP_MODE))throw Error('EXPLICIT_CI_MODE_REQUIRED');
-  if(baseline&&process.platform!=='darwin')throw Error('MAC_NORMAL_STARTUP_BASELINE_ONLY');
+  if(baseline&&!['darwin','win32'].includes(process.platform))throw Error('NATIVE_NORMAL_STARTUP_BASELINE_ONLY');
   if(output!==resolve(directory,'dist'))throw Error('OWNED_CI_EVIDENCE_DIRECTORY_REQUIRED');
   evidenceAllowed=true;
   await mkdir(output,{recursive:true});
   const session=resolve(process.env.HONGAI_RENDERER_SESSION??'');
   if(!process.env.HONGAI_RENDERER_SESSION||!process.env.HONGAI_OFFICIAL_CI_APP)throw Error('EXPLICIT_CI_PATHS_REQUIRED');
-  const args=process.platform==='darwin'?[join(directory,'mac_ci_probe.py'),...(baseline?['--startup-baseline']:[]),process.env.HONGAI_OFFICIAL_CI_APP,session]:['-NoProfile','-NonInteractive','-File',join(directory,'windows_ci_probe.ps1'),'-SessionDirectory',session];
+  const args=process.platform==='darwin'?[join(directory,'mac_ci_probe.py'),...(baseline?['--startup-baseline']:[]),process.env.HONGAI_OFFICIAL_CI_APP,session]:['-NoProfile','-NonInteractive','-File',join(directory,'windows_ci_probe.ps1'),'-SessionDirectory',session,...(baseline?['-StartupBaseline']:[])];
   const program=process.platform==='darwin'?'python3':join(process.env.WINDIR,'System32','WindowsPowerShell','v1.0','powershell.exe');
   helper=spawn(program,args,{shell:false,windowsHide:true,stdio:['pipe','pipe','pipe']});
   const closed=new Promise(resolve=>helper.once('close',(code,signal)=>resolve({code,signal})));

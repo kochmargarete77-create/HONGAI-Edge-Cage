@@ -27,10 +27,24 @@ try {
     $watch=[HongaiRendererCi.Native]::BeginLifetime([uint32]$fixtureProcess.Id)
     $initial=$watch.Sample()
     if (-not $initial.AliveKnown -or -not $initial.Alive -or $initial.ExitCodeKnown) { throw 'OWN_CHILD_INITIAL_LIFETIME_UNKNOWN' }
+    Assert-StartupBaselineProcess $watch ([uint32]$fixtureProcess.Id) $watch.Created
+    $baselineRejected=0
+    foreach ($baselineCase in @(@{watch=$null;pid=[uint32]$fixtureProcess.Id;created=$watch.Created},@{watch=$watch;pid=([uint32]$fixtureProcess.Id+1);created=$watch.Created},@{watch=$watch;pid=[uint32]$fixtureProcess.Id;created=($watch.Created+1)})) {
+        try { Assert-StartupBaselineProcess $baselineCase.watch $baselineCase.pid $baselineCase.created;throw 'BAD_BASELINE_IDENTITY_ACCEPTED' }
+        catch {if((Get-ProbeFailureCode $_) -cnotin @('OFFICIAL_BASELINE_PROCESS_HANDLE_REQUIRED','OFFICIAL_BASELINE_PROCESS_IDENTITY_MISMATCH')){throw 'BASELINE_IDENTITY_REJECTION_WRONG'};$baselineRejected++}
+    }
     $rootPid=[uint32]$fixtureProcess.Id
     $rootLifetimeWatch=$watch
     $rootLifetimeClock=[Diagnostics.Stopwatch]::StartNew()
     # Keep identity false: our unsigned own child is not an official client.
+    $rootLifetimeIdentityVerified=$false
+    $StartupBaseline=$true
+    $rootLifetimeIdentityVerified=$true
+    $baselineCimReads=0
+    function Get-CimInstance {param([string]$ClassName,[string]$Filter);$script:baselineCimReads++;return $null}
+    $baselineFlag=Get-RootExactPortFlagObservation
+    if($baselineFlag.known -or $null -ne $baselineFlag.present -or $baselineCimReads -ne 0){throw 'BASELINE_READ_DEBUG_ARGUMENTS'}
+    $StartupBaseline=$false
     $rootLifetimeIdentityVerified=$false
     Start-Sleep -Milliseconds 1100
     Record-DueLifetimeSamples
@@ -38,6 +52,11 @@ try {
     if (-not $fixtureProcess.WaitForExit(10000)) { throw 'OWN_CHILD_DID_NOT_EXIT' }
     $exited=$watch.Sample()
     if (-not $exited.AliveKnown -or $exited.Alive -or -not $exited.ExitCodeKnown -or $exited.ExitCode -ne 17) { throw 'SAME_HANDLE_EXIT_CODE_NOT_OBSERVED' }
+    try {Assert-StartupBaselineProcess $watch ([uint32]$fixtureProcess.Id) $watch.Created;throw 'EXITED_BASELINE_ACCEPTED'}
+    catch {if((Get-ProbeFailureCode $_) -cne 'OFFICIAL_BASELINE_PROCESS_EXITED'){throw 'EARLY_BASELINE_EXIT_NOT_REJECTED'};$baselineRejected++}
+    $watch.Dispose()
+    try {Assert-StartupBaselineProcess $watch ([uint32]$fixtureProcess.Id) $watch.Created;throw 'UNKNOWN_BASELINE_ACCEPTED'}
+    catch {if((Get-ProbeFailureCode $_) -cne 'OFFICIAL_BASELINE_PROCESS_LIVENESS_UNKNOWN'){throw 'UNKNOWN_BASELINE_NOT_REJECTED'};$baselineRejected++}
     if (@($lifetimeSamples|Where-Object {$_.requestedSeconds -gt 1 -and $_.observed}).Count -ne 0) { throw 'FUTURE_SAMPLES_FABRICATED' }
     if (-not [HongaiRendererCi.Native]::HasExactArgument('own-fixture --remote-debugging-port=50194','--remote-debugging-port=50194')) { throw 'EXACT_ARGUMENT_NOT_RECOGNIZED' }
     foreach ($command in @('own-fixture --remote-debugging-port=501940','own-fixture --remote-debugging-port=50195','own-fixture --label="text --remote-debugging-port=50194"')) {
@@ -68,7 +87,7 @@ try {
         if ($fixture259.Id -gt 0 -and -not $fixture259.HasExited) { $fixture259.Kill();$fixture259.WaitForExit() }
         $fixture259.Dispose()
     }
-    Write-Probe @{type='lifetime-fixture';source='OWN_POWERSHELL_CHILD_ONLY';sameHandleExitCode17Verified=$true;exitCode259Disambiguated=$true;oneSecondAliveSampleVerified=$true;futureSamplesUnknown=$true;exactArgumentBooleanVerified=$true;staleOwnedLivenessNotReused=$true;actualClaudeLaunched=$false}
+    Write-Probe @{type='lifetime-fixture';source='OWN_POWERSHELL_CHILD_ONLY';sameHandleExitCode17Verified=$true;exitCode259Disambiguated=$true;oneSecondAliveSampleVerified=$true;futureSamplesUnknown=$true;exactArgumentBooleanVerified=$true;staleOwnedLivenessNotReused=$true;baselineRejectedCases=$baselineRejected;baselineDoesNotReadDebugArguments=$true;actualClaudeLaunched=$false}
 } finally {
     if ($null -ne $watch) { $watch.Dispose() }
     if ($fixtureProcess.Id -gt 0 -and -not $fixtureProcess.HasExited) { $fixtureProcess.Kill();$fixtureProcess.WaitForExit() }

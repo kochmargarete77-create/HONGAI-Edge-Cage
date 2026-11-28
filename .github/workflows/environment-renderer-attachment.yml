@@ -13,12 +13,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
-            mode: PUBLIC_CDP_PROBE
-            label: macos-15-probe
-          - runner: macos-15
+          - runner: windows-2025
             mode: NORMAL_NO_ARGUMENT_BASELINE
-            label: macos-15-baseline
+            label: windows-2025-baseline
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -65,6 +62,7 @@ jobs:
           New-Item -ItemType Directory -Path $official -Force|Out-Null
           python ../environment-capabilities/fetch_official.py --platform win-x64 --directory $official > dist/official-source.json
           if($LASTEXITCODE){throw 'OFFICIAL_PACKAGE_FETCH_FAILED'}
+          if((Get-FileHash -LiteralPath (Join-Path $official 'Claude.msix') -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'd95045a5354f2058fc380b5f1400ad3b66c841692644cb4c0c70ca3d4b6ccd5a'){throw 'MATCHED_WINDOWS_BASELINE_PACKAGE_REQUIRED'}
           $nativePS=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
           & $nativePS -NoProfile -NonInteractive -File ../environment-capabilities/windows/Audit-Msix.ps1 -PackagePath (Join-Path $official 'Claude.msix') > dist/official-signature.json
           if($LASTEXITCODE){throw 'OFFICIAL_PACKAGE_SIGNATURE_NOT_ACCEPTED'}
