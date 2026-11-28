@@ -258,20 +258,17 @@ static NSArray *ObserveWindows(AXUIElementRef appAX) {
         InitialMainWindow = (AXUIElementRef)CFRetain(main);
     return windows;
 }
-static NSArray *DevToolsCandidates(AXUIElementRef appAX) {
+static NSArray *NewOwnedWindowCandidates(AXUIElementRef appAX) {
     NSMutableArray *found = [NSMutableArray array];
     for (id value in ObserveWindows(appAX)) {
+        if (CFGetTypeID((__bridge CFTypeRef)value) != AXUIElementGetTypeID()) continue;
         AXUIElementRef window = (__bridge AXUIElementRef)value;
         if (!AXOwned(window) || (InitialMainWindow && CFEqual(window, InitialMainWindow))) continue;
-        if (DevToolsTitle(AXString(window, kAXTitleAttribute, 512))) [found addObject:value];
+        [found addObject:value];
     }
-    UIDiagnostics[@"newDevToolsCandidateCount"] = @(found.count);
-    BOOL newWindow = NO;
-    for (id value in WindowSnapshot(appAX)) {
-        AXUIElementRef window = (__bridge AXUIElementRef)value;
-        if (AXOwned(window) && InitialMainWindow && !CFEqual(window, InitialMainWindow)) newWindow = YES;
-    }
-    UIDiagnostics[@"newOwnedWindowObserved"] = B(newWindow);
+    UIDiagnostics[@"newOwnedWindowCount"] = @(found.count);
+    UIDiagnostics[@"newDevToolsCandidateCount"] = @0; // A new window/title is not DevTools evidence.
+    UIDiagnostics[@"newOwnedWindowObserved"] = B(found.count > 0);
     return found;
 }
 static AXUIElementRef DiscoverDevToolsMenu(AXUIElementRef appAX) {
@@ -337,20 +334,24 @@ static void Text(NSString *text) {
     }
 }
 static AXUIElementRef ConsolePrompt(AXUIElementRef window) {
+    NSUInteger count = 0; AXUIElementRef selected = NULL;
     for (id value in Walk(window)) {
         AXUIElementRef entry = (__bridge AXUIElementRef)value;
         NSString *role = AXString(entry, kAXRoleAttribute, 80);
         if (![role isEqualToString:@"AXTextArea"] && ![role isEqualToString:@"AXTextField"]) continue;
         NSString *description = AXString(entry, kAXDescriptionAttribute, 256);
         NSString *title = AXString(entry, kAXTitleAttribute, 256);
-        if ([description isEqualToString:@"Console prompt"] || [title isEqualToString:@"Console prompt"])
-            return (AXUIElementRef)CFRetain(entry);
+        if ([description isEqualToString:@"Console prompt"] || [title isEqualToString:@"Console prompt"]) {
+            count++; selected = entry;
+        }
     }
-    return NULL;
+    UIDiagnostics[@"consolePromptCount"] = @(count);
+    return count == 1 && selected ? (AXUIElementRef)CFRetain(selected) : NULL;
 }
-static AXUIElementRef OutputContainer(AXUIElementRef prompt) {
+static AXUIElementRef OutputContainer(AXUIElementRef prompt, AXUIElementRef window) {
     AXUIElementRef cursor = (AXUIElementRef)CFRetain(prompt);
     for (NSUInteger depth = 0; depth < 10; depth++) {
+        if (CFEqual(cursor, window)) break; // Do not search outside this new owned window.
         NSString *identifier = AXString(cursor, CFSTR("AXDOMIdentifier"), 128);
         if (!identifier) identifier = AXString(cursor, kAXIdentifierAttribute, 128);
         if ([identifier isEqualToString:@"console-messages"]) return cursor;
@@ -360,6 +361,80 @@ static AXUIElementRef OutputContainer(AXUIElementRef prompt) {
         CFRelease(cursor); cursor = next;
     }
     CFRelease(cursor); return NULL;
+}
+static BOOL FixedControlLabel(AXUIElementRef element, NSString *expected) {
+    // Only UI control metadata, never AXValue/AXStaticText/page content.
+    for (id name in @[(__bridge id)kAXTitleAttribute, (__bridge id)kAXDescriptionAttribute, (__bridge id)kAXHelpAttribute]) {
+        if ([AXString(element, (__bridge CFStringRef)name, 128) isEqualToString:expected]) return YES;
+    }
+    return NO;
+}
+static BOOL TabRole(NSString *role) {
+    return [role isEqualToString:@"AXRadioButton"] || [role isEqualToString:@"AXTab"];
+}
+static BOOL NearestTabGroupMatches(AXUIElementRef tab, AXUIElementRef expected) {
+    id cursor = AX(tab, kAXParentAttribute);
+    for (NSUInteger depth = 0; depth < 10 && cursor; depth++) {
+        if (CFGetTypeID((__bridge CFTypeRef)cursor) != AXUIElementGetTypeID()) return NO;
+        AXUIElementRef element = (__bridge AXUIElementRef)cursor;
+        if ([AXString(element, kAXRoleAttribute, 80) isEqualToString:@"AXTabGroup"]) return CFEqual(element, expected);
+        cursor = AX(element, kAXParentAttribute);
+    }
+    return NO;
+}
+static BOOL ConsoleTabSelected(AXUIElementRef tab) {
+    // Read scalar selection only after identifying this specific DevTools control.
+    for (id attribute in @[(__bridge id)kAXSelectedAttribute, (__bridge id)kAXValueAttribute]) {
+        id value = AX(tab, (__bridge CFStringRef)attribute);
+        if ([value isKindOfClass:NSNumber.class] && [value doubleValue] == 1.0) return YES;
+    }
+    return NO;
+}
+static BOOL VerifyDevToolsStructure(AXUIElementRef window, AXUIElementRef *consoleTab) {
+    // New-window identity is necessary, not sufficient. Titles never decide this gate.
+    RequireAXOwner(window); *consoleTab = NULL;
+    UIDiagnostics[@"devToolsStructureMode"] = @"NOT_IDENTIFIED";
+    UIDiagnostics[@"devToolsStructureVerified"] = @NO;
+    UIDiagnostics[@"consoleOutputStructureCount"] = @0;
+    NSUInteger groups = 0, consoleTabs = 0, companions = 0, customize = 0;
+    AXUIElementRef selected = NULL;
+    NSArray *nodes = Walk(window);
+    for (id value in nodes) {
+        AXUIElementRef element = (__bridge AXUIElementRef)value;
+        NSString *role = AXString(element, kAXRoleAttribute, 80);
+        if (([role isEqualToString:@"AXButton"] || [role isEqualToString:@"AXPopUpButton"] ||
+             [role isEqualToString:@"AXMenuButton"]) && FixedControlLabel(element, @"Customize and control DevTools")) customize++;
+        if (![role isEqualToString:@"AXTabGroup"] || !FixedControlLabel(element, @"Panels")) continue;
+        groups++;
+        NSMutableSet *labels = [NSMutableSet set];
+        for (id descendant in Walk(element)) {
+            AXUIElementRef tab = (__bridge AXUIElementRef)descendant;
+            if (!TabRole(AXString(tab, kAXRoleAttribute, 80))) continue;
+            if (!NearestTabGroupMatches(tab, element)) continue;
+            if (FixedControlLabel(tab, @"Console")) { consoleTabs++; selected = tab; }
+            for (NSString *label in @[@"Elements", @"Sources", @"Network", @"Performance", @"Memory", @"Application", @"Security"])
+                if (FixedControlLabel(tab, label)) [labels addObject:label];
+        }
+        companions += labels.count;
+    }
+    UIDiagnostics[@"panelsTabGroupCount"] = @(groups);
+    UIDiagnostics[@"panelsConsoleTabCount"] = @(consoleTabs);
+    UIDiagnostics[@"panelsCompanionTabCount"] = @(companions);
+    UIDiagnostics[@"devToolsCustomizeButtonCount"] = @(customize);
+    AXUIElementRef prompt = ConsolePrompt(window);
+    AXUIElementRef output = prompt ? OutputContainer(prompt, window) : NULL;
+    BOOL direct = prompt && output;
+    if (output) CFRelease(output);
+    if (prompt) CFRelease(prompt);
+    UIDiagnostics[@"consoleOutputStructureCount"] = @(direct ? 1 : 0);
+    if (direct) UIDiagnostics[@"devToolsStructureMode"] = @"DIRECT_CONSOLE_STRUCTURE";
+    else if (groups == 1 && consoleTabs == 1 && companions >= 2 && customize == 1 && selected) {
+        *consoleTab = (AXUIElementRef)CFRetain(selected);
+        UIDiagnostics[@"devToolsStructureMode"] = @"PANELS_CONTROLS_STRUCTURE";
+    } else return NO;
+    UIDiagnostics[@"devToolsStructureVerified"] = @YES;
+    UIDiagnostics[@"newDevToolsCandidateCount"] = @1;
+    return YES;
 }
 static void Focus(AXUIElementRef appAX, AXUIElementRef window, AXUIElementRef prompt) {
     Liveness();
@@ -423,11 +498,16 @@ static NSDictionary *ConsoleMetadata(AXUIElementRef output, AXUIElementRef promp
     return nil;
 }
 static NSDictionary *ReadMetadata(AXUIElementRef appAX, AXUIElementRef window, NSString *marker) {
+    NSArray *windows = NewOwnedWindowCandidates(appAX);
+    if (windows.count != 1 || !CFEqual((__bridge CFTypeRef)windows[0], window))
+        Fail(@"UNIQUE_DEVTOOLS_WINDOW_CHANGED");
+    UIDiagnostics[@"newDevToolsCandidateCount"] = @1; // Previously verified structural window, rechecked unique.
     AXUIElementRef prompt = ConsolePrompt(window);
-    if (!prompt) return nil;
+    if (!prompt) Fail(@"UNIQUE_DEVTOOLS_CONSOLE_PROMPT_NOT_OBSERVED");
     Report[@"consolePromptIdentified"] = @YES;
-    AXUIElementRef output = OutputContainer(prompt);
-    if (!output) { CFRelease(prompt); return nil; }
+    AXUIElementRef output = OutputContainer(prompt, window);
+    UIDiagnostics[@"consoleOutputStructureCount"] = @(output ? 1 : 0);
+    if (!output) { CFRelease(prompt); Fail(@"DEVTOOLS_CONSOLE_OUTPUT_STRUCTURE_NOT_OBSERVED"); }
     Report[@"consoleOutputContainerIdentified"] = @YES;
     Report[@"devToolsOpened"] = @YES; // Structural evidence, never a title-only claim.
     @try {
@@ -574,7 +654,7 @@ int main(int argc, const char *argv[]) {
                     Key(34, flags);
                     double openEnd = MIN(Deadline, Now() + 5);
                     while (Now() < openEnd) {
-                        candidates = DevToolsCandidates(appAX);
+                        candidates = NewOwnedWindowCandidates(appAX);
                         if (candidates.count) break;
                         Pause(0.2);
                     }
@@ -590,23 +670,50 @@ int main(int argc, const char *argv[]) {
                     UIDiagnostics[@"devToolsMenuActionInvoked"] = B(result == kAXErrorSuccess);
                     double menuEnd = MIN(Deadline, Now() + 5);
                     while (result == kAXErrorSuccess && Now() < menuEnd) {
-                        candidates = DevToolsCandidates(appAX);
+                        candidates = NewOwnedWindowCandidates(appAX);
                         if (candidates.count) break;
                         Pause(0.2);
                     }
                     WindowServerDiagnostics();
                 }
-                if (!candidates.count || candidates.count > 4) Fail(@"BUILTIN_DEVTOOLS_WINDOWS_NOT_IDENTIFIED");
+                if (!candidates.count) Fail(@"BUILTIN_DEVTOOLS_WINDOWS_NOT_IDENTIFIED");
+                if (candidates.count != 1) Fail(@"MULTIPLE_NEW_OWNED_WINDOWS_AMBIGUOUS");
                 Stage(@"READING_FRESH_CONTENT_RENDERER_METADATA");
                 NSMutableArray *matched = [NSMutableArray array];
                 for (id value in candidates) {
                     Stage(@"READING_DEVTOOLS_WINDOW_METADATA");
                     AXUIElementRef window = (__bridge AXUIElementRef)value;
+                    Stage(@"VERIFYING_UNIQUE_NEW_WINDOW_DEVTOOLS_STRUCTURE");
+                    AXUIElementRef consoleTab = NULL;
+                    double structureEnd = MIN(Deadline, Now() + 6);
+                    BOOL structure = NO;
+                    while (Now() < structureEnd) {
+                        Liveness();
+                        NSArray *current = NewOwnedWindowCandidates(appAX);
+                        if (current.count != 1 || !CFEqual((__bridge CFTypeRef)current[0], window))
+                            Fail(@"UNIQUE_DEVTOOLS_WINDOW_CHANGED");
+                        structure = VerifyDevToolsStructure(window, &consoleTab);
+                        if (structure) break;
+                        Pause(0.2);
+                    }
+                    if (!structure) Fail(@"OWNED_NEW_WINDOW_WITHOUT_DEVTOOLS_STRUCTURE");
                     InputApp = appAX; InputWindow = window; InputPrompt = NULL;
                     AXUIElementPerformAction(window, kAXRaiseAction);
                     AXUIElementSetAttributeValue(window, kAXMainAttribute, kCFBooleanTrue);
-                    Key(35, kCGEventFlagMaskCommand | kCGEventFlagMaskShift); // Public DevTools command menu.
-                    Text(@"Show Console"); Key(36, 0); Pause(0.5);
+                    Pause(0.15);
+                    if (consoleTab) {
+                        @try {
+                            CheckInputFocus(); RequireAXOwner(consoleTab);
+                            AXError action = AXUIElementPerformAction(consoleTab, kAXPressAction);
+                            UIDiagnostics[@"consoleTabActionStatus"] = AXStatus(action);
+                            UIDiagnostics[@"consoleTabActionInvoked"] = B(action == kAXErrorSuccess);
+                            if (action != kAXErrorSuccess) Fail(@"DEVTOOLS_CONSOLE_TAB_ACTION_NOT_ACCEPTED");
+                            Pause(0.3);
+                            UIDiagnostics[@"consoleTabSelected"] = B(ConsoleTabSelected(consoleTab));
+                            if (![UIDiagnostics[@"consoleTabSelected"] boolValue]) Fail(@"DEVTOOLS_CONSOLE_TAB_SELECTION_NOT_VERIFIED");
+                        } @finally { CFRelease(consoleTab); }
+                    }
+                    Stage(@"READING_DEVTOOLS_WINDOW_METADATA");
                     NSString *first = [NSString stringWithFormat:@"HONGAI_%@_%@", runID, nonceOne];
                     NSDictionary *before = ReadMetadata(appAX, window, first);
                     if (![before[@"origin"] isEqualToString:@"CLAUDE_HTTPS"] || ![before[@"topLevel"] boolValue] ||

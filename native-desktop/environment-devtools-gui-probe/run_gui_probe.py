@@ -43,11 +43,14 @@ UI_BOOLEAN_KEYS = {
     "focusedWindowOwned", "uniqueMainWindowFocused", "newOwnedWindowObserved", "menuBarObserved",
     "developerTopMenuObserved", "viewTopMenuObserved", "devToolsMenuItemObserved", "devToolsMenuActionInvoked",
     "initialMainWindowVerified", "initialActivationVerified",
+    "devToolsStructureVerified", "consoleTabActionInvoked", "consoleTabSelected",
 }
 UI_COUNT_KEYS = {
     "axWindowCount", "ownedWindowServerCount", "ownedOnscreenNormalWindowCount", "ownedAXWindowCount",
     "ownedStandardWindowCount", "unverifiedWindowOwnerCount", "devToolsTitleClassCount", "missingTitleCount",
     "otherTitleCount", "newDevToolsCandidateCount", "enabledDevToolsMenuItemCount",
+    "newOwnedWindowCount", "panelsTabGroupCount", "panelsConsoleTabCount", "panelsCompanionTabCount",
+    "devToolsCustomizeButtonCount", "consolePromptCount", "consoleOutputStructureCount",
 }
 UI_AX_STATUSES = {"OBSERVED", "NO_VALUE", "UNSUPPORTED", "API_DISABLED", "CANNOT_COMPLETE", "OTHER_AX_ERROR", "EMPTY", "LIMIT"}
 UI_ENUMS = {
@@ -55,6 +58,8 @@ UI_ENUMS = {
     "axWindowStatus": UI_AX_STATUSES,
     "windowServerStatus": {"OBSERVED", "UNAVAILABLE", "LIMIT", "NOT_OBSERVED_WITHOUT_CAPTURE_PERMISSION"},
     "devToolsMenuActionStatus": UI_AX_STATUSES,
+    "consoleTabActionStatus": UI_AX_STATUSES,
+    "devToolsStructureMode": {"NOT_IDENTIFIED", "DIRECT_CONSOLE_STRUCTURE", "PANELS_CONTROLS_STRUCTURE"},
 }
 
 
@@ -237,6 +242,7 @@ def parse_report(data, run_id):
             fail("NATIVE_GUI_ORIGIN_NOT_ALLOWLISTED")
         if ui.get("initialMainWindowVerified") is not True or ui.get("initialActivationVerified") is not True:
             fail("NATIVE_GUI_INITIAL_WINDOW_EVIDENCE_INCOMPLETE")
+        validate_structure_evidence(ui)
         zone = report.get("initialTimeZone")
         if not isinstance(zone, str) or not re.fullmatch(r"[A-Za-z0-9_+/-]{1,96}", zone) or report.get("confirmationTimeZone") != zone:
             fail("NATIVE_GUI_TIMEZONE_CONFIRMATION_INVALID")
@@ -255,6 +261,23 @@ def validate_ui_diagnostics(value):
             fail("NATIVE_GUI_UI_DIAGNOSTIC_COUNT_INVALID")
         if key in UI_ENUMS and (type(item) is not str or item not in UI_ENUMS[key]):
             fail("NATIVE_GUI_UI_DIAGNOSTIC_ENUM_INVALID")
+
+
+def validate_structure_evidence(value):
+    """Validate fixed structural observations; no title/new-window-only acceptance."""
+    validate_ui_diagnostics(value)
+    if (value.get("newOwnedWindowCount") != 1 or value.get("newDevToolsCandidateCount") != 1 or
+            value.get("devToolsStructureVerified") is not True or value.get("consolePromptCount") != 1 or
+            value.get("consoleOutputStructureCount") != 1):
+        fail("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE")
+    mode = value.get("devToolsStructureMode")
+    if mode == "DIRECT_CONSOLE_STRUCTURE":
+        return
+    if (mode != "PANELS_CONTROLS_STRUCTURE" or value.get("panelsTabGroupCount") != 1 or
+            value.get("panelsConsoleTabCount") != 1 or value.get("panelsCompanionTabCount", 0) < 2 or
+            value.get("devToolsCustomizeButtonCount") != 1 or value.get("consoleTabActionInvoked") is not True or
+            value.get("consoleTabSelected") is not True):
+        fail("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE")
 
 
 def compile_broker(session, home):

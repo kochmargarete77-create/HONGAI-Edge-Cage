@@ -38,7 +38,10 @@ class GuiProbeFixtures(unittest.TestCase):
                       status="READ_ONLY_RENDERER_METADATA_OBSERVED", code="STAGE1_REAL_GUI_METADATA_READBACK",
                       phase="CONFIRMING_SAME_DEVTOOLS_WINDOW_METADATA", permissionsScope="CURRENT_GUI_BROKER_ONLY",
                       runID=self.run_id, originCategory="CLAUDE_HTTPS", initialTimeZone="UTC", confirmationTimeZone="UTC",
-                      uiDiagnostics={"initialMainWindowVerified": True, "initialActivationVerified": True})
+                      uiDiagnostics={"initialMainWindowVerified": True, "initialActivationVerified": True,
+                                     "newOwnedWindowCount": 1, "newDevToolsCandidateCount": 1,
+                                     "devToolsStructureVerified": True, "devToolsStructureMode": "DIRECT_CONSOLE_STRUCTURE",
+                                     "consolePromptCount": 1, "consoleOutputStructureCount": 1})
         return result
 
     def parse(self, value):
@@ -150,6 +153,52 @@ class GuiProbeFixtures(unittest.TestCase):
                                          "windowServerStatus": "OBSERVED", "ownedOnscreenNormalWindowCount": 0})
         subject.validate_ui_diagnostics({"axWindowStatus": "CANNOT_COMPLETE", "axWindowCount": None,
                                          "windowServerStatus": "OBSERVED", "ownedOnscreenNormalWindowCount": 1})
+
+    def test_direct_console_structure_needs_unique_window_prompt_and_messages_mapping(self):
+        evidence = self.record()["uiDiagnostics"]
+        subject.validate_structure_evidence(evidence)
+        for key in ("newOwnedWindowCount", "newDevToolsCandidateCount", "consolePromptCount", "consoleOutputStructureCount"):
+            for count in (0, 2):
+                with self.subTest(key=key, count=count):
+                    self.error("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE",
+                               lambda key=key, count=count: subject.validate_structure_evidence({**evidence, key: count}))
+        self.error("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE",
+                   lambda: subject.validate_structure_evidence({**evidence, "devToolsStructureVerified": False}))
+
+    def test_panels_structure_needs_same_group_companions_customize_and_selected_console(self):
+        evidence = {**self.record()["uiDiagnostics"], "devToolsStructureMode": "PANELS_CONTROLS_STRUCTURE",
+                    "panelsTabGroupCount": 1, "panelsConsoleTabCount": 1, "panelsCompanionTabCount": 2,
+                    "devToolsCustomizeButtonCount": 1, "consoleTabActionInvoked": True, "consoleTabSelected": True}
+        subject.validate_structure_evidence(evidence)
+        for key, invalid in (("panelsTabGroupCount", 2), ("panelsConsoleTabCount", 2),
+                             ("panelsCompanionTabCount", 1), ("devToolsCustomizeButtonCount", 0),
+                             ("consoleTabActionInvoked", False), ("consoleTabSelected", False)):
+            with self.subTest(key=key):
+                self.error("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE",
+                           lambda key=key, invalid=invalid: subject.validate_structure_evidence({**evidence, key: invalid}))
+
+    def test_title_shortcut_and_new_window_cannot_replace_console_structure(self):
+        evidence = {"initialMainWindowVerified": True, "initialActivationVerified": True,
+                    "newOwnedWindowCount": 1, "newDevToolsCandidateCount": 1, "devToolsTitleClassCount": 1,
+                    "newOwnedWindowObserved": True, "devToolsStructureMode": "NOT_IDENTIFIED",
+                    "consolePromptCount": 0, "consoleOutputStructureCount": 0}
+        report = {**self.record(), "uiDiagnostics": evidence, "keyboardEventsSent": True,
+                  "shortcutCandidate": "MCP_CURRENT_CMD_OPTION_I"}
+        self.error("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE", lambda: self.parse(report))
+
+    def test_missing_messages_mapping_stays_not_accepted_even_with_realistic_ui_counters(self):
+        report = self.record()
+        report["uiDiagnostics"]["consoleOutputStructureCount"] = 0
+        self.error("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE", lambda: self.parse(report))
+        report.update(status="NOT_ACCEPTED", code="DEVTOOLS_CONSOLE_OUTPUT_STRUCTURE_NOT_OBSERVED",
+                      metadataReadbackAccepted=False, consoleOutputContainerIdentified=False)
+        self.assertEqual(self.parse(report)["status"], "NOT_ACCEPTED")
+
+    def test_structural_diagnostics_do_not_allow_raw_labels_or_unknown_identity_modes(self):
+        self.error("NATIVE_GUI_UI_DIAGNOSTIC_FIELD_NOT_ALLOWED",
+                   lambda: subject.validate_ui_diagnostics({"actualConsoleLabel": "SYNTHETIC_PRIVATE"}))
+        self.error("NATIVE_GUI_UI_DIAGNOSTIC_ENUM_INVALID",
+                   lambda: subject.validate_ui_diagnostics({"devToolsStructureMode": "TITLE_MATCH"}))
 
 
 if __name__ == "__main__":

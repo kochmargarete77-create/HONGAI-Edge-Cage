@@ -33,7 +33,18 @@ PYTHONDONTWRITEBYTECODE=1 python3 native-devtools-gui-probe/run_gui_probe.py \
 - 正常启动后先等待官方进程 `active`、`finishedLaunching`、唯一 owned `AXStandardWindow` 及同一个实际 focused/main 窗口，核对激活结果；没有这些证据不发送快捷键。之后每段输入仍核对当前 active/focus。
 - 输出 `uiDiagnostics` 的固定布尔、计数、分类和 AX 错误枚举。区分 AX 为 EMPTY、UNSUPPORTED、CANNOT_COMPLETE 与实际窗口计数；未知计数为 null。可选 WindowServer 只取已归属 PID 的正常/可见窗口数量，不读取窗口名、截图或窗口正文。没有 capture 权限时跳过该可选诊断，不要求客户打开三项权限。
 - 仅识别菜单栏的 Developer/View 分类与三个固定内置 DevTools 菜单项标签。两条文档化快捷键均未出现窗口时，只有唯一 enabled 且 owned 的公开 DevTools 菜单项才尝试 AXPress，动作成功仍须观察真正的新窗口。没有匹配就失败，不点击任意开发/登录菜单。
-- DevTools 标题仅作候选分类，候选必须是新的 owned 窗口；`devToolsOpened=true` 还必须取得实际 Console prompt 及明确输出祖先结构，不能由标题或动作单独判定。开发设置仍只写官方 MCP 文档指定的新 Claude 目录，不猜测或批量写其他位置。
+- DevTools 标题仅作诊断分类，完全不参与候选通过条件。开发设置仍只写官方 MCP 文档指定的新 Claude 目录，不猜测或批量写其他位置。
+
+## 新窗口出现、标题不匹配后的结构归属增量
+
+第二轮真实 CI 已确认快捷键后新增一个 owned 窗口，但两个窗口的标题都不是预期 DevTools 标题。这证明了新窗口出现，不能单凭此判定其用途。本增量只消除标题依赖，不放宽输入和结果归属门槛。
+
+- 仅允许**唯一新 owned 窗口**作为候选，每次结构检查及两次 metadata 读取前重新核对；增加其他窗口或身份改变即停。标题既不必要，也不充分。
+- 输入前只读取角色、固定控件标签和归属，不读取静态文本正文、页面或通用 AXValue。可接受的结构为：唯一 `Console prompt` 编辑控件及其 `console-messages` 祖先；或唯一 `Panels` tab group 内的唯一 `Console` tab、至少两种同组的固定同伴 tab，加唯一 `Customize and control DevTools` 控件。tab 必须以最近的 tab-group 祖先归属，不能跨面板凑数。
+- 这些固定标签来自 Chrome DevTools 的 [InspectorView](https://github.com/ChromeDevTools/devtools-frontend/blob/main/front_end/ui/legacy/InspectorView.ts)、[MainImpl](https://github.com/ChromeDevTools/devtools-frontend/blob/main/front_end/entrypoints/main/MainImpl.ts) 和 [ConsolePrompt](https://github.com/ChromeDevTools/devtools-frontend/blob/main/front_end/panels/console/ConsolePrompt.ts)；其 AX 映射仍须真实 CI 验证，不能把源码 DOM/ARIA 规则当成 macOS AX 映射已验收。
+- 只有完整结构成立才点击已识别 Console tab，并回读该具体控件的标量选中态；取消了向未经结构确认窗口输入 `Show Console` 命令的路径。只读表达式输入前仍须唯一 prompt、明确输出祖先、实际窗口/prompt 焦点、每对象 owned PID 复核。
+- `uiDiagnostics` 仅新增固定控件计数、结构模式和动作状态；不输出实际标题、标签、AX 树或原始控制台。两个 nonce、白名单 origin、顶层、明确未登录路由、同一窗口确认和精确清理门槛保持不变。
+- 若本版 Chromium 没把 `console-messages` 映射到可辨识 AX 祖先，则明确 `DEVTOOLS_CONSOLE_OUTPUT_STRUCTURE_NOT_OBSERVED`；不改用任意文本搜索、剪贴板或宽泛祖先猜测。此时该公开 GUI 路径仍未验收，不继续增加快捷键或声称原生接入完成。
 
 输出 schema `hongai.official-devtools-gui-probe.v1`。`settingsWritten`、`devToolsOpened`、`targetIdentified`、`metadataReadbackAccepted`、`cleanupVerified` 分开。成功状态仅 `READ_ONLY_RENDERER_METADATA_OBSERVED`；原生硬件/helper/MCP/账号业务/首次启动覆盖/完整环境始终 false。该阶段不做 Sensors/Protocol Monitor 时区覆盖，后续必须在真实只读接入成功后另行实现与验收，不能把 `restored=false` 解释成已完成复原。
 
