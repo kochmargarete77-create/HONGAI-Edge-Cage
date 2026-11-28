@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:anyprefix="http://schemas.microsoft.com/appx/manifest/uap/windows10/10" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities">
+  <Identity Name="Fixture.Container" Publisher="CN=Fixture Publisher" Version="1.0.0.0" ProcessorArchitecture="arm64" />
+  <Applications><Application Id="Container" anyprefix:RuntimeBehavior="packagedClassicApp" anyprefix:TrustLevel="appContainer" /></Applications>
+  <Capabilities><rescap:Capability Name="runFullTrust" /></Capabilities>
+</Package>
