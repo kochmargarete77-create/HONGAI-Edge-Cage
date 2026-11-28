@@ -14,6 +14,8 @@ $ProgressPreference = 'SilentlyContinue'
 $started = [DateTime]::UtcNow
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $owned = @{}
+$ownedLiveness = @{}
+$ownedRefreshKnown = $false
 $excludedExistingServices = @{}
 $allowedExistingServicesCount = 0
 $packageName = $null
@@ -24,6 +26,14 @@ $ready = $false
 $failureCode = $null
 $existingProcessSummary = $null
 $startupExperiment = $null
+$rootLifetimeWatch = $null
+$rootLifetimeClock = $null
+$rootLifetimeIdentityVerified = $false
+$rootLifetimeHandleAttempted = $false
+$lifetimeSamples = @()
+foreach ($milestone in @(1,5,15,30)) {
+    $lifetimeSamples += @{requestedSeconds=$milestone;observed=$false;observedSeconds=$null;aliveKnown=$false;alive=$null;exitCodeKnown=$false;exitCode=$null;exactPortFlagKnown=$false;exactPortFlagPresent=$null;verifiedDescendantsKnown=$false;verifiedLiveDescendants=$null}
+}
 $profileMode = 'FRESH_GITHUB_CI_USER_DEFAULT'
 $probeStage = 'CI_GUARD'
 $stageFallbacks = @{
@@ -53,7 +63,8 @@ $knownFailureCodes = @(
     'RANDOM_HIGH_PORT_UNAVAILABLE','DEBUG_PORT_ALREADY_LISTENING_BEFORE_ACTIVATION','DEBUG_LISTENER_PORT_MISMATCH',
     'DEBUG_LISTENER_NOT_OWNED_BY_THIS_RUN','DEBUG_LISTENER_PID_REUSED','DEBUG_LISTENER_MULTIPLE_OWNERS','OFFICIAL_PROCESS_DID_NOT_RETAIN_ISOLATED_FLAGS',
     'OFFICIAL_DEBUG_FLAGS_OR_PROFILE_NOT_AVAILABLE','APPMODEL_COM_INITIALIZATION_FAILED','APPMODEL_MANAGER_UNAVAILABLE','APPMODEL_ACTIVATION_FAILED',
-    'PROCESS_NOT_RUNNING','PROCESS_IMAGE_UNAVAILABLE','PROCESS_PACKAGE_UNAVAILABLE','PROCESS_TIME_UNAVAILABLE','PROCESS_HANDLE_UNAVAILABLE','COMMAND_LINE_UNAVAILABLE'
+    'PROCESS_NOT_RUNNING','PROCESS_IMAGE_UNAVAILABLE','PROCESS_PACKAGE_UNAVAILABLE','PROCESS_TIME_UNAVAILABLE','PROCESS_HANDLE_UNAVAILABLE','COMMAND_LINE_UNAVAILABLE',
+    'LIFETIME_HANDLE_IDENTITY_MISMATCH'
 )
 
 function Set-ProbeStage([string]$Value) {
@@ -121,6 +132,8 @@ function Test-ExcludedExistingService([object]$Fact) {
 
 function Update-OwnedProcesses {
     if ($rootPid -eq 0) { return }
+    $script:ownedRefreshKnown=$false
+    foreach ($knownId in @($owned.Keys)) { $ownedLiveness[$knownId]=@{known=$false;alive=$null} }
     $processes = @(Get-CimInstance Win32_Process)
     # Repeated passes admit grandchildren only through a previously verified
     # parent. No global Claude/process-name kill is ever used.
@@ -128,18 +141,99 @@ function Update-OwnedProcesses {
         $added = $false
         foreach ($p in $processes) {
             $id = [uint32]$p.ProcessId
-            if ($owned.ContainsKey($id)) { continue }
+            if ($owned.ContainsKey($id)) {
+                # Refresh OS identity/liveness for accepted instances without
+                # repeatedly hashing/verifying the same immutable package file.
+                try {
+                    $current=[HongaiRendererCi.Native]::Read($id)
+                    if ($current.Created -eq $owned[$id].Created -and $current.Package -ceq $packageName -and [string]::Equals($current.Image,$owned[$id].Image,[StringComparison]::OrdinalIgnoreCase)) {
+                        $ownedLiveness[$id]=@{known=$true;alive=$current.Running}
+                    } else { $ownedLiveness[$id]=@{known=$false;alive=$null} }
+                } catch { $ownedLiveness[$id]=@{known=$false;alive=$null} }
+                continue
+            }
             if ($id -ne $rootPid -and -not $owned.ContainsKey([uint32]$p.ParentProcessId)) { continue }
             try {
                 $fact = Get-VerifiedFact $id
                 if (Test-ExcludedExistingService $fact) { continue }
                 if ($fact.Created -lt $started.ToFileTimeUtc()) { continue }
                 $owned[$id] = $fact
+                $ownedLiveness[$id]=@{known=$true;alive=$true}
                 $added = $true
             } catch { }
         }
         if (-not $added) { break }
     }
+    $script:ownedRefreshKnown=$true
+}
+
+function Get-RootExactPortFlagObservation {
+    $result=@{known=$false;present=$null}
+    if ($null -eq $rootLifetimeWatch -or -not $rootLifetimeIdentityVerified) { return $result }
+    try {
+        $state=$rootLifetimeWatch.Sample()
+        if (-not $state.AliveKnown -or -not $state.Alive) { return $result }
+        $record=Get-CimInstance Win32_Process -Filter ("ProcessId="+$rootPid)
+        if ($null -eq $record -or [string]::IsNullOrEmpty([string]$record.CommandLine)) { return $result }
+        $confirmation=[HongaiRendererCi.Native]::Read($rootPid)
+        if ($confirmation.Created -ne $rootLifetimeWatch.Created -or $confirmation.Package -cne $packageName -or -not $confirmation.Running) { return $result }
+        # The raw command line is used only by this local Boolean check and is
+        # never persisted, returned in an event, or added to a report object.
+        $result.present=[HongaiRendererCi.Native]::HasExactArgument([string]$record.CommandLine,('--remote-debugging-port='+$port))
+        $result.known=$true
+    } catch { }
+    finally { $record=$null }
+    return $result
+}
+
+function Get-LifetimeSnapshot([bool]$IncludeFlag) {
+    $snapshot=@{aliveKnown=$false;alive=$null;exitCodeKnown=$false;exitCode=$null;exactPortFlagKnown=$false;exactPortFlagPresent=$null;verifiedDescendantsKnown=$ownedRefreshKnown;verifiedLiveDescendants=0}
+    if ($null -ne $rootLifetimeWatch) {
+        try {
+            $state=$rootLifetimeWatch.Sample()
+            $snapshot.aliveKnown=$state.AliveKnown
+            if ($state.AliveKnown) { $snapshot.alive=$state.Alive }
+            $snapshot.exitCodeKnown=$state.ExitCodeKnown
+            if ($state.ExitCodeKnown) { $snapshot.exitCode=[long]$state.ExitCode }
+        } catch { }
+    }
+    foreach ($id in @($owned.Keys)) {
+        if ([uint32]$id -eq $rootPid -or (Test-ExcludedExistingService $owned[$id])) { continue }
+        if (-not $ownedLiveness.ContainsKey($id) -or -not $ownedLiveness[$id].known) { $snapshot.verifiedDescendantsKnown=$false;continue }
+        if ($ownedLiveness[$id].alive) { $snapshot.verifiedLiveDescendants++ }
+    }
+    if (-not $snapshot.verifiedDescendantsKnown) { $snapshot.verifiedLiveDescendants=$null }
+    if ($IncludeFlag) {
+        $flag=Get-RootExactPortFlagObservation
+        $snapshot.exactPortFlagKnown=$flag.known
+        $snapshot.exactPortFlagPresent=$flag.present
+    }
+    return $snapshot
+}
+
+function Record-DueLifetimeSamples {
+    if ($null -eq $rootLifetimeClock) { return }
+    foreach ($sample in $lifetimeSamples) {
+        if (-not $sample.observed -and $rootLifetimeClock.Elapsed.TotalSeconds -ge $sample.requestedSeconds) {
+            $snapshot=Get-LifetimeSnapshot $true
+            foreach ($key in $snapshot.Keys) { $sample[$key]=$snapshot[$key] }
+            $sample.observed=$true
+            $sample.observedSeconds=[Math]::Round($rootLifetimeClock.Elapsed.TotalSeconds,3)
+        }
+    }
+}
+
+function Save-OfficialProcessLifetime([hashtable]$BeforeCleanup,[hashtable]$AfterCleanup,[int]$Terminated) {
+    if ([string]::IsNullOrEmpty($env:HONGAI_RENDERER_EVIDENCE)) { return }
+    try {
+        $evidenceRoot=[IO.Path]::GetFullPath($env:HONGAI_RENDERER_EVIDENCE)
+        if (-not [string]::Equals($evidenceRoot,[IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'dist')),[StringComparison]::OrdinalIgnoreCase)) { return }
+        Assert-PlainDirectory $evidenceRoot
+        $report=@{schema='hongai.windows-official-process-lifetime.v1';scope='ACTIVATION_RETURNED_PID_ONLY';activationReturnedPid=($rootPid -ne 0);handleAttempted=$rootLifetimeHandleAttempted;handleHeld=($null -ne $rootLifetimeWatch);identityVerified=$rootLifetimeIdentityVerified;samples=$lifetimeSamples;finalBeforeCleanup=$BeforeCleanup;afterOwnedCleanup=$AfterCleanup;probeTerminatedOwnedCount=$Terminated;failureCode=$failureCode;argvScope='ROOT_COMMAND_LINE_ONLY_NOT_ACTIVATION_CALLBACK';descendantScope='OBSERVED_VERIFIED_DESCENDANTS_NOT_EXHAUSTIVE';rawCommandLineSaved=$false;existingServicesTouched=$false}
+        $bytes=(New-Object Text.UTF8Encoding($false)).GetBytes(($report|ConvertTo-Json -Depth 8)+[Environment]::NewLine)
+        $stream=[IO.File]::Open((Join-Path $evidenceRoot 'windows-official-process-lifetime.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.Write($bytes,0,$bytes.Length);$stream.Flush() } finally { $stream.Dispose() }
+    } catch { }
 }
 
 function Get-FreshProbePort {
@@ -349,6 +443,19 @@ namespace HongaiRendererCi {
     [PreserveSig] int ActivateForProtocol(IntPtr id, IntPtr items, out uint pid);
   }
   public static class Native {
+    public sealed class LifetimeState { public bool AliveKnown; public bool Alive; public bool ExitCodeKnown; public uint ExitCode; }
+    public sealed class LifetimeWatch : IDisposable {
+      IntPtr handle; public readonly uint Pid; public readonly long Created;
+      internal LifetimeWatch(IntPtr h,uint pid,long created){handle=h;Pid=pid;Created=created;}
+      public LifetimeState Sample(){
+        LifetimeState state=new LifetimeState();if(handle==IntPtr.Zero)return state;
+        uint wait=WaitForSingleObject(handle,0);
+        if(wait==258){state.AliveKnown=true;state.Alive=true;}
+        else if(wait==0){state.AliveKnown=true;state.Alive=false;uint code;if(GetExitCodeProcess(handle,out code)){state.ExitCodeKnown=true;state.ExitCode=code;}}
+        return state;
+      }
+      public void Dispose(){if(handle!=IntPtr.Zero){CloseHandle(handle);handle=IntPtr.Zero;}}
+    }
     static volatile int controlState;
     public static void BeginControl() {
       // .NET Framework Console.In.ReadLineAsync can synchronously block before
@@ -370,6 +477,20 @@ namespace HongaiRendererCi {
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)] static extern int GetPackageFullName(IntPtr h, ref uint length, StringBuilder name);
     [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr h, out long created, out long exited, out long kernel, out long user);
     [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr h, uint code);
+    [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
+    [DllImport("shell32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)] static extern IntPtr CommandLineToArgvW(string command,out int count);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+    public static LifetimeWatch BeginLifetime(uint pid){
+      IntPtr h=OpenProcess(0x00101000,false,pid);if(h==IntPtr.Zero)throw new InvalidOperationException("LIFETIME_HANDLE_UNAVAILABLE");
+      long created,exit,kernel,user;if(!GetProcessTimes(h,out created,out exit,out kernel,out user)){CloseHandle(h);throw new InvalidOperationException("LIFETIME_TIME_UNAVAILABLE");}
+      return new LifetimeWatch(h,pid,created);
+    }
+    public static bool HasExactArgument(string command,string expected){
+      int count;IntPtr block=CommandLineToArgvW(command,out count);
+      if(block==IntPtr.Zero || count<1 || count>256)throw new InvalidOperationException("COMMAND_LINE_UNAVAILABLE");
+      try{for(int i=0;i<count;i++){if(String.Equals(Marshal.PtrToStringUni(Marshal.ReadIntPtr(block,i*IntPtr.Size)),expected,StringComparison.Ordinal))return true;}return false;}
+      finally{LocalFree(block);}
+    }
     public static uint Activate(string id, string arguments) {
       int init=CoInitializeEx(IntPtr.Zero, 0);
       if (init<0 && init!=unchecked((int)0x80010106)) throw new InvalidOperationException("APPMODEL_COM_INITIALIZATION_FAILED");
@@ -444,16 +565,23 @@ namespace HongaiRendererCi {
     $arguments = '--remote-debugging-port=' + $port
     Set-ProbeStage 'APPMODEL_ACTIVATION'
     $rootPid = [HongaiRendererCi.Native]::Activate(($family + '!' + [string]$app.Id), $arguments)
+    $rootLifetimeClock=[Diagnostics.Stopwatch]::StartNew()
+    $rootLifetimeHandleAttempted=$true
+    try { $rootLifetimeWatch=[HongaiRendererCi.Native]::BeginLifetime($rootPid) } catch { }
     Set-ProbeStage 'ACTIVATED_PROCESS_VERIFY'
     $rootFact = Get-VerifiedFact $rootPid
     if (Test-ExcludedExistingService $rootFact) { Reject 'ACTIVATION_RETURNED_EXISTING_SERVICE' }
     if ($rootFact.Created -lt $started.ToFileTimeUtc()) { Reject 'ACTIVATION_RETURNED_EXISTING_PROCESS' }
+    if ($null -ne $rootLifetimeWatch -and $rootLifetimeWatch.Created -ne $rootFact.Created) { Reject 'LIFETIME_HANDLE_IDENTITY_MISMATCH' }
+    $rootLifetimeIdentityVerified=$true
     $owned[$rootPid] = $rootFact
+    $ownedLiveness[$rootPid]=@{known=$true;alive=$true}
     $startupDeadline = [Math]::Min(45, $TimeoutSeconds - 2)
     while ($clock.Elapsed.TotalSeconds -lt $startupDeadline) {
         Set-ProbeStage 'DEBUG_PORT_WAIT'
         Assert-NotStopped
         Update-OwnedProcesses
+        Record-DueLifetimeSamples
         Set-ProbeStage 'DEBUG_LISTENER_VERIFY'
         $listeners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
         $listenerPid=Get-VerifiedProbeListenerOwner $listeners $port
@@ -471,6 +599,7 @@ namespace HongaiRendererCi {
         if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) { Reject 'WINDOWS_RENDERER_PROBE_TIMEOUT' }
         if ((Get-ProbeControlState) -eq 1) { break }
         Update-OwnedProcesses
+        Record-DueLifetimeSamples
         Start-Sleep -Milliseconds 200
     }
 } catch {
@@ -481,6 +610,8 @@ namespace HongaiRendererCi {
     Write-Probe $errorEvent
 } finally {
     Set-ProbeStage 'CLEANUP'
+    try { Update-OwnedProcesses;Record-DueLifetimeSamples } catch { }
+    $beforeCleanup=Get-LifetimeSnapshot $true
     $terminated = 0
     $cleanupVerified = $true
     if ($rootPid -ne 0) {
@@ -493,11 +624,20 @@ namespace HongaiRendererCi {
         Start-Sleep -Milliseconds 150
         foreach ($fact in @($owned.Values)) {
             if (Test-ExcludedExistingService $fact) { continue }
+            if ($fact.Pid -eq $rootPid -and $null -ne $rootLifetimeWatch -and $fact.Created -eq $rootLifetimeWatch.Created) {
+                $state=$rootLifetimeWatch.Sample()
+                if (-not $state.AliveKnown -or $state.Alive) { $cleanupVerified=$false }
+                continue
+            }
             try { $current=[HongaiRendererCi.Native]::Read($fact.Pid);if ($current.Created -eq $fact.Created -and $current.Running) { $cleanupVerified=$false } } catch {
                 if ($null -ne (Get-Process -Id $fact.Pid -ErrorAction SilentlyContinue)) { $cleanupVerified=$false }
             }
         }
     }
+    try { Update-OwnedProcesses } catch { }
+    $afterCleanup=Get-LifetimeSnapshot $false
+    Save-OfficialProcessLifetime $beforeCleanup $afterCleanup $terminated
+    if ($null -ne $rootLifetimeWatch) { $rootLifetimeWatch.Dispose() }
     Write-Probe @{type='finished';terminated=$terminated;cleanupVerified=$cleanupVerified;allowedExistingServicesCount=$allowedExistingServicesCount}
 }
 if ($null -ne $failureCode) { exit 3 }

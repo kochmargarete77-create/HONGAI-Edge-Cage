@@ -377,6 +377,108 @@ class MacProbeTests(unittest.TestCase):
         self.assertEqual(len(checks), 2)  # Before startup and immediately before activation only.
         self.assertEqual(records[1]["type"], "finished")
 
+    def test_baseline_cli_is_explicit_and_does_not_change_default_invocation(self):
+        with mock.patch.object(subject, "run_probe", return_value=0) as run:
+            self.assertEqual(subject.main(["--startup-baseline", "/approved/Claude.app", "/approved/session"]), 0)
+            run.assert_called_once_with("/approved/Claude.app", "/approved/session", startup_baseline=True)
+        with mock.patch.object(subject, "run_probe", return_value=0) as run:
+            self.assertEqual(subject.main(["/approved/Claude.app", "/approved/session"]), 0)
+            run.assert_called_once_with("/approved/Claude.app", "/approved/session")
+
+    def test_baseline_broker_request_has_no_debug_port_precheck(self):
+        app = self.root / "Claude.app"
+        executable = app / "Contents/MacOS/Claude"
+        record = {"type": "launched", "pid": 321, "executableMatches": True,
+                  "bundleMatches": True, "launchEpochMillis": 1000000}
+        with mock.patch.object(subject.time, "time", return_value=1000), mock.patch.object(subject, "require_unused_debug_port", side_effect=AssertionError("no baseline port")), mock.patch.object(subject, "bounded_command", return_value=(0, json.dumps(record).encode())) as invoke, mock.patch.object(subject, "snapshot_processes", return_value={321: {"start": "s", "command": str(executable)}}):
+            result = subject.launch_workspace_application(self.root / "broker", app, executable, self.root, self.root, None, startup_baseline=True)
+        self.assertEqual(result.pid, 321)
+        self.assertEqual(invoke.call_args.args[0][3], "STARTUP_BASELINE")
+        self.assertNotIn("remote-debugging", " ".join(invoke.call_args.args[0]))
+        self.error("BASELINE_MUST_NOT_REQUEST_DEBUG_PORT", lambda: subject.launch_workspace_application(self.root / "broker", app, executable, self.root, self.root, 54321, startup_baseline=True))
+        source = Path(subject.__file__).with_name("mac_launch_workspace.m").read_text(encoding="utf-8")
+        self.assertIn("configuration.arguments = startupBaseline ? @[]", source)
+
+    def test_baseline_requires_thirty_monotonic_seconds_and_no_listener_or_profile_reads(self):
+        app = self.root / "Claude.app"
+        executable = app / "Contents/MacOS/Claude"
+        process = mock.Mock(pid=321, stamp="s")
+        process.poll.return_value = None
+        rows = {321: {"parent": 1, "start": "s", "command": str(executable)}}
+        clock = [0.0]
+        def sleep(seconds):
+            clock[0] += seconds
+        owned = {321: "s"}
+        with mock.patch.object(subject, "poll_control", return_value=None), mock.patch.object(subject.time, "monotonic", side_effect=lambda: clock[0]), mock.patch.object(subject.time, "sleep", side_effect=sleep), mock.patch.object(subject, "snapshot_processes", return_value=rows), mock.patch.object(subject, "profile_budget", return_value=0), mock.patch.object(subject, "bounded_command", side_effect=AssertionError("no baseline lsof/CDP")), mock.patch.object(subject, "read_endpoint", side_effect=AssertionError("no profile read")):
+            observed = subject.observe_startup_baseline(process, app, executable, self.root, owned)
+        self.assertEqual(observed, 30)
+        self.assertGreaterEqual(clock[0], 30)
+        self.assertGreater(process.poll.call_count, 1)
+
+    def test_baseline_early_root_exit_does_not_claim_thirty_seconds(self):
+        process = mock.Mock(pid=321)
+        process.poll.return_value = 1
+        with mock.patch.object(subject, "snapshot_processes", return_value={}), mock.patch.object(subject, "poll_control", return_value=None):
+            self.error("OFFICIAL_BASELINE_PROCESS_EXITED", lambda: subject.observe_startup_baseline(process, self.root / "Claude.app", self.root / "Claude.app/Contents/MacOS/Claude", self.root, {321: "s"}))
+
+    def test_baseline_unknown_new_main_pid_is_unresolved_and_not_owned(self):
+        app = self.root / "Claude.app"
+        executable = app / "Contents/MacOS/Claude"
+        process = mock.Mock(pid=321)
+        process.poll.return_value = 1
+        rows = {999: {"parent": 1, "start": "new", "command": str(executable)}}
+        owned = {321: "gone"}
+        with mock.patch.object(subject, "snapshot_processes", return_value=rows), mock.patch.object(subject.os, "kill") as kill:
+            self.error("PROCESS_HANDOFF_UNRESOLVED", lambda: subject.baseline_process_rows(process, app, executable, owned))
+        self.assertEqual(owned, {321: "gone"})
+        kill.assert_not_called()
+
+    def test_baseline_cancelled_before_thirty_seconds_never_returns_ready(self):
+        with mock.patch.object(subject, "poll_control", return_value="EOF"):
+            self.error("CI_PROBE_CANCELLED_BEFORE_READY", lambda: subject.observe_startup_baseline(mock.Mock(), self.root / "Claude.app", self.root / "Claude.app/Contents/MacOS/Claude", self.root, {}))
+
+    def test_baseline_handoff_error_keeps_termination_evidence_when_cleanup_unresolved(self):
+        app = self.root / "Claude.app"
+        executable = app / "Contents/MacOS/Claude"
+        application = mock.Mock(pid=321, stamp="s")
+        exit_evidence = {"observed": False, "exitCode": None, "signalNumber": None, "signalName": None,
+                         "terminationObserved": True, "exitStatusSource": "NSWORKSPACE_PID_LIVENESS_NO_EXIT_STATUS"}
+        application.exit_metadata.return_value = exit_evidence
+        stream = io.StringIO()
+        with mock.patch.object(subject, "require_disposable_ci"), mock.patch.object(subject, "poll_control", return_value=None), mock.patch.object(subject.Path, "home", return_value=self.root), mock.patch.object(subject, "default_profile_absent", return_value=True), mock.patch.object(subject, "snapshot_processes", return_value={}), mock.patch.object(subject, "signed_executable", return_value=(app, executable)), mock.patch.object(subject, "compile_workspace_broker", return_value=self.root / "broker"), mock.patch.object(subject, "launch_workspace_application", return_value=application), mock.patch.object(subject, "observe_startup_baseline", side_effect=subject.ProbeError("PROCESS_HANDOFF_UNRESOLVED")), mock.patch.object(subject, "cleanup_owned", return_value=False), mock.patch.dict(os.environ, {"RUNNER_TEMP": str(self.root)}), contextlib.redirect_stdout(stream):
+            self.assertEqual(subject.run_probe(str(app), str(self.root / "session"), startup_baseline=True), 2)
+        ending = json.loads(stream.getvalue())
+        self.assertEqual(ending["type"], "error")
+        self.assertEqual(ending["code"], "PROCESS_HANDOFF_UNRESOLVED")
+        self.assertFalse(ending["cleanupVerified"])
+        self.assertEqual(ending["processExit"], exit_evidence)
+        self.assertEqual(ending["startupObservedSeconds"], 0)
+
+    def test_baseline_ready_has_no_port_and_waits_for_stop_with_precise_cleanup(self):
+        app = self.root / "Claude.app"
+        executable = app / "Contents/MacOS/Claude"
+        application = mock.Mock(pid=321, stamp="s")
+        application.poll.return_value = None
+        rows = {321: {"start": "s", "parent": 1, "command": str(executable)}}
+        selector = mock.MagicMock()
+        selector.__enter__.return_value = selector
+        selector.select.return_value = [True]
+        stream = io.StringIO()
+        with mock.patch.object(subject, "require_disposable_ci"), mock.patch.object(subject, "poll_control", return_value=None), mock.patch.object(subject.Path, "home", return_value=self.root), mock.patch.object(subject, "default_profile_absent", return_value=True), mock.patch.object(subject, "snapshot_processes", side_effect=[{}, {}, rows]), mock.patch.object(subject, "signed_executable", return_value=(app, executable)), mock.patch.object(subject, "compile_workspace_broker", return_value=self.root / "broker"), mock.patch.object(subject, "select_unused_debug_port", side_effect=AssertionError("baseline must not allocate port")), mock.patch.object(subject, "launch_workspace_application", return_value=application) as launch, mock.patch.object(subject, "observe_startup_baseline", return_value=30), mock.patch.object(subject, "bounded_command", side_effect=AssertionError("baseline must not call lsof/CDP")), mock.patch.object(subject.selectors, "DefaultSelector", return_value=selector), mock.patch.object(subject.os, "read", return_value=b"stop\n"), mock.patch.object(subject, "cleanup_owned", return_value=True) as cleanup, mock.patch.dict(os.environ, {"RUNNER_TEMP": str(self.root)}), contextlib.redirect_stdout(stream):
+            self.assertEqual(subject.run_probe(str(app), str(self.root / "session"), startup_baseline=True), 0)
+        records = [json.loads(line) for line in stream.getvalue().splitlines()]
+        ready, ending = records
+        self.assertEqual(ready, {"type": "ready", "startupBaselineOnly": True, "signatureVerified": True,
+                                "pid": 321, "startupObservedSeconds": 30, "stableOfficialProcessObserved": True,
+                                "loopbackListenerVerified": False})
+        self.assertNotIn("port", ready)
+        self.assertEqual(ending["phase"], "STOP_REQUESTED_BY_CONTROL")
+        self.assertTrue(ending["cleanupVerified"])
+        self.assertTrue(ending["startupBaselineOnly"])
+        self.assertEqual(ending["startupObservedSeconds"], 30)
+        self.assertEqual(launch.call_args.kwargs, {"startup_baseline": True})
+        cleanup.assert_called_once_with(application, app, {321: "s"})
+
 
 if __name__ == "__main__":
     unittest.main()

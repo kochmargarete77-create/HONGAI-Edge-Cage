@@ -22,12 +22,13 @@ int main(int argc, const char *argv[]) {
                 Finish(@{@"type": @"error", @"code": @"WORKSPACE_BROKER_PATH_INVALID"}, 2);
             [values addObject:value];
         }
+        BOOL startupBaseline = [values[2] isEqualToString:@"STARTUP_BASELINE"];
         NSScanner *portScanner = [NSScanner scannerWithString:values[2]];
         portScanner.charactersToBeSkipped = nil;
         NSInteger port = 0;
         NSCharacterSet *nonDigits = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet];
-        if ([values[2] length] != 5 || [values[2] rangeOfCharacterFromSet:nonDigits].location != NSNotFound ||
-            ![portScanner scanInteger:&port] || !portScanner.isAtEnd || port < 49152 || port > 65535)
+        if (!startupBaseline && ([values[2] length] != 5 || [values[2] rangeOfCharacterFromSet:nonDigits].location != NSNotFound ||
+            ![portScanner scanInteger:&port] || !portScanner.isAtEnd || port < 49152 || port > 65535))
             Finish(@{@"type": @"error", @"code": @"WORKSPACE_BROKER_DEBUG_PORT_INVALID"}, 2);
         NSURL *applicationURL = [[NSURL fileURLWithPath:values[0] isDirectory:YES] URLByResolvingSymlinksInPath];
         NSURL *executableURL = [[NSURL fileURLWithPath:values[1]] URLByResolvingSymlinksInPath];
@@ -41,7 +42,7 @@ int main(int argc, const char *argv[]) {
         configuration.promptsUserIfNeeded = NO;
         // Test only Electron's documented debugging switch. Default profile is
         // allowed only for a preflight-verified fresh disposable CI user.
-        configuration.arguments = @[[ @"--remote-debugging-port=" stringByAppendingString:values[2]]];
+        configuration.arguments = startupBaseline ? @[] : @[[ @"--remote-debugging-port=" stringByAppendingString:values[2]]];
         // Normal user's HOME; only transient TMPDIR is private to this test.
         configuration.environment = @{@"HOME": values[3], @"TMPDIR": values[4]};
         [NSApplication sharedApplication];

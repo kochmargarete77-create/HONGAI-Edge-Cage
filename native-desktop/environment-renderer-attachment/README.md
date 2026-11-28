@@ -28,6 +28,27 @@ stdout 是 JSON Lines，仅有以下记录：
 
 错误为 `{"type":"error","code":"固定代码"}`，退出码 2。终态成功退出码 0。stdin 发送 `stop`、`{"action":"stop"}` 或关闭 stdin（EOF）结束；不要发送任意命令、页面内容或凭据。总生命周期 90 秒；未建立端口或达到生命周期上限均失败。调用方必须等终态，不能仅收到 ready 就将整个探针判为通过。
 
+## 无参数启动基线（独立 CI 对照）
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 native-renderer-attachment/mac_ci_probe.py \
+  --startup-baseline "/approved/official-fixture/Claude.app" "$RUNNER_TEMP/new-baseline-session"
+```
+
+该模式保留相同的 CI 限定、官方验签、NSWorkspace 配置、正常 HOME/TMPDIR、默认资料不存在前检与精确清理；唯一实验变量是 broker 向官方应用传入 `arguments=[]`。它不选择端口、不调用 lsof、不打开 CDP，也不读取任何默认资料内容。新的默认资料允许正常创建。必须在另一个全新运行器 job 运行带调试参数的对照，不在同一用户先后运行两种模式，不清理或复用前一轮资料。
+
+使用 monotonic 计时，观察同一已验签官方入口对应的新 root PID 和启动身份至少30秒，每轮仅跟踪已核验父子关系中的 bundle 子进程，不做页面或功能性检查。root 提前消失则本轮不通过；若出现无法归属的同一主可执行文件的新 PID，报 `PROCESS_HANDOFF_UNRESOLVED`，不把新 PID 自动认作本轮进程，也不结束它。该类未归属进程存在时 `cleanupVerified=false`，保留 handoff 错误及真实的 PID 终止证据，真实 exitCode/signal 仍未知。
+
+完成30秒后输出：
+
+```json
+{"type":"ready","startupBaselineOnly":true,"signatureVerified":true,"pid":123,"startupObservedSeconds":30,"stableOfficialProcessObserved":true,"loopbackListenerVerified":false}
+```
+
+此 ready 只证明该观察窗的进程存活，不代表应用登录、界面、网络、调试接口或任何环境模型接入成功。它没有 `port`。随后仍等待 `stop`/EOF 并核验清理，激活后的总控制界限仍为90秒；不能收到 ready 后直接杀 helper。终态包含 `startupBaselineOnly` 与 `startupObservedSeconds`；完整30秒未完成时后者为0，不能当作完成证据。构建/验签所需时间另受各自有限超时约束，调用方的 ready 超时须覆盖构建和30秒观察。
+
+A（无参数）也退出只说明 CI 基线未建立；A 存活而 B（调试参数）退出只能记录参数与启动失败有关；B 存活却无监听只能记录未观察到公开调试端口。无明确应用证据时均不能声称“开关被禁用”。原两位置参数的调试探针保持原行为。
+
 ## 证据范围
 
 控制管道的 stop/EOF 在 ready 前也生效：入口、每个构建步骤之间、请求激活之前、等待端口的每轮均非阻塞检查；尚未 ready 即取消时明确返回 `CI_PROBE_CANCELLED_BEFORE_READY` 并清理已核验测试进程，不等待90秒自然超时。已经开始的单次受限编译/验签/NSWorkspace请求会先在各自超时内收敛；不会把控制输入转发给官方应用。

@@ -23,6 +23,7 @@ import threading
 import time
 
 MAX_RUNTIME = 90
+BASELINE_OBSERVATION_SECONDS = 30
 MAX_PROFILE_BYTES = 256 * 1024 * 1024
 MAX_PROFILE_ENTRIES = 4096
 MAX_PROCESS_OUTPUT = 1024 * 1024
@@ -464,10 +465,18 @@ class WorkspaceApplication:
                 "exitStatusSource": "NSWORKSPACE_PID_LIVENESS_NO_EXIT_STATUS"}
 
 
-def launch_workspace_application(binary, app, executable, session, home, port):
-    require_unused_debug_port(port)
+def launch_workspace_application(binary, app, executable, session, home, port, startup_baseline=False):
+    if type(startup_baseline) is not bool:
+        fail("CI_PROBE_MODE_INVALID")
+    if startup_baseline:
+        if port is not None:
+            fail("BASELINE_MUST_NOT_REQUEST_DEBUG_PORT")
+        launch_argument = "STARTUP_BASELINE"
+    else:
+        require_unused_debug_port(port)
+        launch_argument = str(port)
     requested = int(time.time() * 1000)
-    code, output = bounded_command((str(binary), str(app), str(executable), str(port),
+    code, output = bounded_command((str(binary), str(app), str(executable), launch_argument,
                                     str(home), str(session / "temp")), 4096, timeout=20,
                                    owned_executable=binary,
                                    environment={"HOME": str(home), "TMPDIR": str(session / "temp") + "/",
@@ -480,6 +489,32 @@ def launch_workspace_application(binary, app, executable, session, home, port):
     if row is None or row["command"] not in (str(executable), executable.name):
         fail("WORKSPACE_APPLICATION_PID_NOT_VERIFIED")
     return WorkspaceApplication(handoff["pid"], row["start"])
+
+
+def baseline_process_rows(process, app, executable, owned):
+    returncode = process.poll()
+    rows = snapshot_processes()
+    if returncode is not None:
+        # A fresh same-executable PID could be a normal self-reexec/handoff.
+        # Observing its path does not establish its ownership or authorize kill.
+        if any(pid not in owned and row["command"] == str(executable)
+               for pid, row in rows.items()):
+            fail("PROCESS_HANDOFF_UNRESOLVED")
+        fail("OFFICIAL_BASELINE_PROCESS_EXITED")
+    update_owned(rows, process.pid, app, owned)
+    return rows
+
+
+def observe_startup_baseline(process, app, executable, session, owned):
+    started = time.monotonic()
+    while True:
+        check_startup_cancellation()
+        baseline_process_rows(process, app, executable, owned)
+        profile_budget(session)  # Own CI session only, never default app data.
+        elapsed = time.monotonic() - started
+        if elapsed >= BASELINE_OBSERVATION_SECONDS:
+            return BASELINE_OBSERVATION_SECONDS
+        time.sleep(min(0.2, BASELINE_OBSERVATION_SECONDS - elapsed))
 
 
 def emit(value):
@@ -609,8 +644,10 @@ class StartupDiagnostics:
         return result
 
 
-def run_probe(raw_app, raw_session):
+def run_probe(raw_app, raw_session, startup_baseline=False):
     require_disposable_ci(sys.platform, os.environ)
+    if type(startup_baseline) is not bool:
+        fail("CI_PROBE_MODE_INVALID")
     check_startup_cancellation()
     home = Path.home()
     candidates = default_profile_candidates(home)
@@ -621,11 +658,12 @@ def run_probe(raw_app, raw_session):
     app, executable = signed_executable(raw_app)
     session = prepare_session(raw_session, os.environ["RUNNER_TEMP"])
     process, owned, failure, launch_error = None, {}, None, None
+    startup_observed = 0
     phase, natural_exit, clean = "BUILDING_TRUSTED_WORKSPACE_BROKER", process_exit_metadata(None), None
     try:
         broker = compile_workspace_broker(session, home)
         check_startup_cancellation()
-        port = select_unused_debug_port()
+        port = None if startup_baseline else select_unused_debug_port()
         # Check again after compilation/port selection, immediately before
         # activating the official application. Never reuse a live profile.
         if not default_profile_absent(candidates):
@@ -633,11 +671,21 @@ def run_probe(raw_app, raw_session):
         if has_claude_process(snapshot_processes()):
             fail("EXISTING_CLAUDE_PROCESS_REFUSES_TEST")
         phase = "REQUESTING_PUBLIC_NS_WORKSPACE_LAUNCH"
-        process = launch_workspace_application(broker, app, executable, session, home, port)
+        if startup_baseline:
+            process = launch_workspace_application(broker, app, executable, session, home, port, startup_baseline=True)
+        else:
+            process = launch_workspace_application(broker, app, executable, session, home, port)
         owned[process.pid] = process.stamp
-        phase = "WAITING_FOR_PUBLIC_DEBUG_PORT"
         deadline = time.monotonic() + MAX_RUNTIME
-        while time.monotonic() < deadline:
+        if startup_baseline:
+            phase = "OBSERVING_NORMAL_OFFICIAL_STARTUP"
+            startup_observed = observe_startup_baseline(process, app, executable, session, owned)
+            emit({"type": "ready", "startupBaselineOnly": True, "signatureVerified": True,
+                  "pid": process.pid, "startupObservedSeconds": startup_observed,
+                  "stableOfficialProcessObserved": True, "loopbackListenerVerified": False})
+        else:
+            phase = "WAITING_FOR_PUBLIC_DEBUG_PORT"
+        while not startup_baseline and time.monotonic() < deadline:
             stop_source = poll_control()
             if stop_source is not None:
                 phase = "STOP_REQUESTED_BEFORE_READY_BY_" + stop_source
@@ -659,21 +707,26 @@ def run_probe(raw_app, raw_session):
                 fail("DEBUG_LISTENER_OBSERVATION_UNAVAILABLE")
             time.sleep(0.2)
         else:
-            fail("PUBLIC_REMOTE_DEBUGGING_PORT_NOT_ESTABLISHED")
-        emit({"type": "ready", "port": port, "pid": process.pid,
-              "signatureVerified": True, "profileIsolationVerified": False,
-              "freshCiProfileVerified": True, "profileMode": "FRESH_GITHUB_CI_USER_DEFAULT",
-              "disposableCiOnly": True,
-              "loopbackListenerVerified": True})
-        phase = "CDP_CONTROL_WINDOW"
+            if not startup_baseline:
+                fail("PUBLIC_REMOTE_DEBUGGING_PORT_NOT_ESTABLISHED")
+        if not startup_baseline:
+            emit({"type": "ready", "port": port, "pid": process.pid,
+                  "signatureVerified": True, "profileIsolationVerified": False,
+                  "freshCiProfileVerified": True, "profileMode": "FRESH_GITHUB_CI_USER_DEFAULT",
+                  "disposableCiOnly": True,
+                  "loopbackListenerVerified": True})
+        phase = "BASELINE_CONTROL_WINDOW" if startup_baseline else "CDP_CONTROL_WINDOW"
         with selectors.DefaultSelector() as selector:
             selector.register(sys.stdin.buffer, selectors.EVENT_READ)
             while time.monotonic() < deadline:
-                returncode = process.poll()
-                if returncode is not None:
-                    natural_exit = process.exit_metadata()
-                    fail("OFFICIAL_TEST_PROCESS_EXITED")
-                update_owned(snapshot_processes(), process.pid, app, owned)
+                if startup_baseline:
+                    baseline_process_rows(process, app, executable, owned)
+                else:
+                    returncode = process.poll()
+                    if returncode is not None:
+                        natural_exit = process.exit_metadata()
+                        fail("OFFICIAL_TEST_PROCESS_EXITED")
+                    update_owned(snapshot_processes(), process.pid, app, owned)
                 profile_budget(session)
                 if selector.select(0.2):
                     data = os.read(sys.stdin.fileno(), 4097)
@@ -684,6 +737,8 @@ def run_probe(raw_app, raw_session):
     except ProbeError as error:
         failure = error.code
         launch_error = error.details
+        if startup_baseline and process is not None:
+            natural_exit = process.exit_metadata()
     except Exception:
         failure = "MAC_CI_PROBE_UNAVAILABLE"
     finally:
@@ -692,10 +747,11 @@ def run_probe(raw_app, raw_session):
                 clean = cleanup_owned(process, app, owned)
             except Exception:
                 clean = False
-            if not clean:
+            if not clean and not (startup_baseline and failure == "PROCESS_HANDOFF_UNRESOLVED"):
                 failure = "TEST_PROCESS_CLEANUP_REQUIRES_REVIEW"
     emit({"type": "error" if failure else "finished", "code": failure or "OWNED_TEST_PROCESSES_STOPPED",
           "phase": phase, "startupMethod": "PUBLIC_NS_WORKSPACE", "processExit": natural_exit,
+          "startupBaselineOnly": startup_baseline, "startupObservedSeconds": startup_observed,
           "cleanupVerified": clean, "launchServicesError": launch_error,
           "startupDiagnostics": {"observed": False, "codes": ["OFFICIAL_STDIO_NOT_OBSERVED_VIA_NS_WORKSPACE"],
                                  "rawTextExported": False,
@@ -706,7 +762,10 @@ def run_probe(raw_app, raw_session):
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     try:
-        if len(args) != 2:
+        startup_baseline = len(args) == 3 and args[0] == "--startup-baseline"
+        if startup_baseline:
+            return run_probe(args[1], args[2], startup_baseline=True)
+        if len(args) != 2 or args[0].startswith("--"):
             fail("USAGE_APP_AND_NEW_CI_SESSION_REQUIRED")
         return run_probe(*args)
     except ProbeError as error:

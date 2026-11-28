@@ -12,7 +12,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [windows-2025, macos-15]
+        include:
+          - runner: windows-2025
+            mode: PUBLIC_CDP_PROBE
+            label: windows-2025
+          - runner: macos-15
+            mode: PUBLIC_CDP_PROBE
+            label: macos-15-probe
+          - runner: macos-15
+            mode: NORMAL_NO_ARGUMENT_BASELINE
+            label: macos-15-baseline
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -20,6 +29,7 @@ jobs:
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       NODE_DISABLE_COMPILE_CACHE: '1'
+      HONGAI_RENDERER_STARTUP_MODE: ${{ matrix.mode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-node@v4
@@ -36,6 +46,7 @@ jobs:
           python3 -m unittest -v test_mac_ci_probe > dist/mac-launcher-tests.txt 2>&1
           official="$(mktemp -d "$RUNNER_TEMP/hongai-official-renderer-XXXXXX")"
           python3 ../environment-capabilities/fetch_official.py --platform mac --directory "$official" > dist/official-source.json
+          python3 -c 'import hashlib,sys; p=sys.argv[1]; expected="800806556cacece6bdacbb9f3aef1849a9ed8d6fc2ee0eb2ed881a098d094eab"; h=hashlib.file_digest(open(p,"rb"),"sha256").hexdigest(); assert h==expected,"MATCHING_BASELINE_OFFICIAL_PACKAGE_REQUIRED"' "$official/Claude.zip"
           python3 ../environment-capabilities/validate_mac_archive.py "$official/Claude.zip" > dist/archive-preflight.json
           expanded="$(mktemp -d "$official/expanded-XXXXXX")"
           ditto -x -k "$official/Claude.zip" "$expanded"
@@ -64,6 +75,8 @@ jobs:
           & $nativePS -NoProfile -NonInteractive -Command '$ErrorActionPreference="Stop";$env:PSModulePath=(Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\Modules")+";"+(Join-Path $env:ProgramFiles "WindowsPowerShell\Modules");Add-AppxPackage -Path $env:HONGAI_OFFICIAL_CI_MSIX -ErrorAction Stop'
           if($LASTEXITCODE){throw 'OFFICIAL_PACKAGE_REGISTRATION_FAILED'}
           $env:HONGAI_OFFICIAL_CI_APP='REGISTERED_CLAUDE_MSIX'
+          & $nativePS -NoProfile -NonInteractive -File windows_lifetime_fixture.ps1 -ApprovedTestRoot $env:TEMP > dist/windows-lifetime-tests.txt
+          if($LASTEXITCODE){throw 'WINDOWS_LIFETIME_FIXTURE_FAILED'}
           $env:HONGAI_RENDERER_SESSION=Join-Path $env:RUNNER_TEMP ('hongai-renderer-session-'+$env:GITHUB_RUN_ID)
           $env:HONGAI_RENDERER_EVIDENCE=Join-Path (Get-Location) 'dist'
           node ci_orchestrator.mjs
@@ -72,7 +85,7 @@ jobs:
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: official-renderer-${{ matrix.runner }}
+          name: official-renderer-${{ matrix.label }}
           path: |
             native-desktop/environment-renderer-attachment/dist/*.json
             native-desktop/environment-renderer-attachment/dist/*tests.txt
