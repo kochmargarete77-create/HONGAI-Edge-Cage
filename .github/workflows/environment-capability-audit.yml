@@ -53,27 +53,20 @@ jobs:
           official="$RUNNER_TEMP/hongai-official-capability"
           mkdir -p "$official"
           python3 fetch_official.py --platform mac --directory "$official" > dist/source-mac.json
-          python3 - "$official/Claude.zip" <<'PY'
-          import posixpath, sys, zipfile
-          with zipfile.ZipFile(sys.argv[1]) as archive:
-              items = archive.infolist()
-              assert 0 < len(items) <= 100000, 'ZIP_ENTRY_LIMIT'
-              assert sum(x.file_size for x in items) <= 3_000_000_000, 'ZIP_EXPANDED_SIZE_LIMIT'
-              names = [x.filename for x in items]
-              assert len(names) == len(set(names)), 'ZIP_DUPLICATE_NAME'
-              assert all(not n.startswith('/') and '\\' not in n and '..' not in n.split('/') for n in names), 'ZIP_PATH_NOT_ALLOWED'
-              for item in items:
-                  if (item.external_attr >> 16) & 0o170000 == 0o120000:
-                      target = archive.read(item).decode('utf-8')
-                      resolved = posixpath.normpath(posixpath.join(posixpath.dirname(item.filename), target))
-                      assert not target.startswith('/') and not resolved.startswith('../') and '\\' not in target, 'ZIP_LINK_NOT_ALLOWED'
-          PY
-          ditto -x -k "$official/Claude.zip" "$official/expanded"
-          python3 audit_macos_app.py "$official/expanded/Claude.app" > dist/official-capability-mac.json
+          python3 validate_mac_archive.py "$official/Claude.zip" > dist/mac-archive-preflight.json
+          expanded="$(mktemp -d "$official/expanded-XXXXXXXX")"
+          test -d "$expanded" && test -z "$(ls -A "$expanded")"
+          ditto -x -k "$official/Claude.zip" "$expanded"
+          python3 audit_macos_app.py "$expanded/Claude.app" > dist/official-capability-mac.json
           python3 - <<'PY'
           import json
           data=json.load(open('dist/official-capability-mac.json'))
+          assert data['schema'] == 'hongai.native-capability-audit.v1', 'AUDIT_SCHEMA_NOT_ACCEPTED'
+          assert data['source'] == 'STATIC_OFFICIAL_APP_INSPECTION', 'ACTUAL_AUDIT_SOURCE_REQUIRED'
+          assert data['status'] == 'OBSERVED', 'PARTIAL_IS_NOT_COMPLETE_STATIC_AUDIT'
           assert data['signature']['requirementVerified'] is True, 'OFFICIAL_REQUIREMENT_NOT_VERIFIED'
+          assert data['slices'] and len(data['slices']) == len(data['app']['architectures']), 'SLICE_COVERAGE_MISSING'
+          assert all(s['signatureMetadataStatus'] == 'OBSERVED' and s['entitlements']['status'] == 'OBSERVED' for s in data['slices']), 'SLICE_CAPABILITIES_NOT_OBSERVED'
           assert data['vendorMetadataProviderEstablished'] is False, 'STATIC_AUDIT_MUST_NOT_ASSERT_RUNTIME_PROVIDER'
           PY
       - name: Upload public metadata and test results only

@@ -55,6 +55,12 @@ PY
 
 Windows 只运行纯单元测试；不尝试执行 codesign 或官方应用。合成测试临时文件仅在本目录 `tmp` 下创建与清理，不写系统用户目录。
 
+## 解包前 ZIP 安全预检
+
+`validate_mac_archive.py <一个绝对ZIP路径>` 仅读档案并输出预检 JSON，**不解包、不执行、不修改档案**。先限制中央目录大小/条数、总展开大小和 link 大小，再逐组件解析 symlink 链与 `..`，拒绝逃逸、循环、Mac 大小写/Unicode重名、目标别名覆盖、特殊文件，以及 local-header 与 central-directory 名称不一致。link 至多 4096 字节，不把任意 link 内容一次读入内存。兼容普通 Framework 的 `Versions/Current` 链和有界 ZIP64。
+
+预检通过后 CI 使用 `mktemp -d` 创建**新的空目录**，然后才运行 `ditto`。最终仍必须验签官方 `.app` 并读取真实声明，ZIP 预检不证明发行方身份或应用已运行。预检/审计输出始终保留；PARTIAL 不满足完整静态能力审计门槛。
+
 ## 官方技术边界
 
 - [Apple Hardened Runtime](https://developer.apple.com/documentation/security/hardened-runtime)
