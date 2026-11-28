@@ -13,6 +13,8 @@ $ProgressPreference = 'SilentlyContinue'
 $started = [DateTime]::UtcNow
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $owned = @{}
+$excludedExistingServices = @{}
+$allowedExistingServicesCount = 0
 $packageName = $null
 $packageRoot = $null
 $rootPid = [uint32]0
@@ -42,7 +44,8 @@ $knownFailureCodes = @(
     'CI_ONLY_GITHUB_HOSTED_WINDOWS_REQUIRED','ABSOLUTE_CI_SESSION_DIRECTORY_REQUIRED','SESSION_MUST_BE_BENEATH_RUNNER_TEMP','SESSION_ANCESTRY_INVALID',
     'CI_PROFILE_MUST_NOT_EXIST','DEFAULT_PROFILE_PRESENT_NO_PROBE','OFFICIAL_REGISTERED_PACKAGE_REQUIRED','OFFICIAL_APPLICATION_ID_REQUIRED',
     'OFFICIAL_IMAGE_OUTSIDE_PACKAGE','OFFICIAL_SIGNATURE_REQUIRED','OFFICIAL_PUBLISHER_REQUIRED','EXISTING_OFFICIAL_PROCESS_NO_PROBE',
-    'ACTIVATION_RETURNED_EXISTING_PROCESS','DEFAULT_PROFILE_CREATED_FLAGS_NOT_HONORED','DEBUG_PORT_FILE_INVALID','DEBUG_LISTENER_NOT_LOOPBACK',
+    'ACTIVATION_RETURNED_EXISTING_PROCESS','ACTIVATION_RETURNED_EXISTING_SERVICE','DEFAULT_PROFILE_CREATED_FLAGS_NOT_HONORED','DEBUG_PORT_FILE_INVALID','DEBUG_LISTENER_NOT_LOOPBACK',
+    'DEBUG_LISTENER_IS_EXISTING_SERVICE',
     'DEBUG_LISTENER_NOT_OWNED_BY_THIS_RUN','DEBUG_LISTENER_PID_REUSED','DEBUG_LISTENER_MULTIPLE_OWNERS','OFFICIAL_PROCESS_DID_NOT_RETAIN_ISOLATED_FLAGS',
     'OFFICIAL_DEBUG_FLAGS_OR_PROFILE_NOT_AVAILABLE','APPMODEL_COM_INITIALIZATION_FAILED','APPMODEL_MANAGER_UNAVAILABLE','APPMODEL_ACTIVATION_FAILED',
     'PROCESS_NOT_RUNNING','PROCESS_IMAGE_UNAVAILABLE','PROCESS_PACKAGE_UNAVAILABLE','PROCESS_TIME_UNAVAILABLE','PROCESS_HANDLE_UNAVAILABLE','COMMAND_LINE_UNAVAILABLE'
@@ -107,6 +110,10 @@ function Get-VerifiedFact([uint32]$Id) {
     return $fact
 }
 
+function Test-ExcludedExistingService([object]$Fact) {
+    return ($excludedExistingServices.ContainsKey([uint32]$Fact.Pid) -and $excludedExistingServices[[uint32]$Fact.Pid] -eq $Fact.Created)
+}
+
 function Update-OwnedProcesses {
     if ($rootPid -eq 0) { return }
     $processes = @(Get-CimInstance Win32_Process)
@@ -120,6 +127,7 @@ function Update-OwnedProcesses {
             if ($id -ne $rootPid -and -not $owned.ContainsKey([uint32]$p.ParentProcessId)) { continue }
             try {
                 $fact = Get-VerifiedFact $id
+                if (Test-ExcludedExistingService $fact) { continue }
                 if ($fact.Created -lt $started.ToFileTimeUtc()) { continue }
                 $owned[$id] = $fact
                 $added = $true
@@ -204,7 +212,27 @@ function Get-ExistingProcessSummary([object[]]$MatchingFacts, [xml]$SelectedMani
         matchingProcessCount=$MatchingFacts.Count;manifestServiceExecutableCount=$declarations.images.Count
         unresolvedServiceDeclarationCount=$declarations.unresolved;serviceRegistrationQueryAccepted=$serviceQueryAccepted;processes=@($groups.Values | Sort-Object { $_.basename }, { $_.classification })
         probeLaunched=$false;existingProcessesTouched=$false;evidenceSaved=$false
+        allowedExistingServicesCount=0
     }
+}
+
+function Get-AllowedExistingServicesCount([hashtable]$Summary) {
+    # Admission is by observed package/SCM/signature facts, never a guessed
+    # executable name. A single unknown/interactive member rejects the run.
+    if ($Summary.matchingProcessCount -isnot [int] -or $Summary.matchingProcessCount -lt 0) { Reject 'EXISTING_OFFICIAL_PROCESS_NO_PROBE' }
+    if ($Summary.matchingProcessCount -eq 0) { return 0 }
+    if ($Summary.serviceRegistrationQueryAccepted -isnot [bool] -or -not $Summary.serviceRegistrationQueryAccepted -or $Summary.unresolvedServiceDeclarationCount -ne 0) { Reject 'EXISTING_OFFICIAL_PROCESS_NO_PROBE' }
+    $count=0
+    foreach ($group in @($Summary.processes)) {
+        if ($group.count -isnot [int] -or $group.count -lt 1 -or $group.classification -cne 'DECLARED_RUNNING_SERVICE_EXECUTABLE' -or
+            $group.manifestServiceDeclared -isnot [bool] -or -not $group.manifestServiceDeclared -or
+            $group.windowsServicePidMatched -isnot [bool] -or -not $group.windowsServicePidMatched -or
+            $group.signatureVerified -isnot [bool] -or -not $group.signatureVerified -or
+            $group.interactiveEntryExecutable -isnot [bool] -or $group.interactiveEntryExecutable) { Reject 'EXISTING_OFFICIAL_PROCESS_NO_PROBE' }
+        $count += $group.count
+    }
+    if ($count -ne $Summary.matchingProcessCount) { Reject 'EXISTING_OFFICIAL_PROCESS_NO_PROBE' }
+    return $count
 }
 
 function Save-ExistingProcessSummary([hashtable]$Summary) {
@@ -363,8 +391,8 @@ namespace HongaiRendererCi {
 }
 '@ | Out-Null
 
-    # Abort if a genuine process already belongs to this package. An existing
-    # singleton must never be captured or killed by a probe.
+    # Reject an existing interactive/unknown client. A separately verified,
+    # manifest-declared running SCM service may remain, always outside ownership.
     Set-ProbeStage 'EXISTING_PROCESS_CHECK'
     $matchingExisting = @()
     foreach ($p in @(Get-CimInstance Win32_Process)) {
@@ -374,10 +402,11 @@ namespace HongaiRendererCi {
         } catch { }
     }
     $existingProcessSummary = Get-ExistingProcessSummary $matchingExisting $manifest $exe
+    try { $allowedExistingServicesCount = Get-AllowedExistingServicesCount $existingProcessSummary }
+    catch { Save-ExistingProcessSummary $existingProcessSummary;throw }
+    $existingProcessSummary.allowedExistingServicesCount = $allowedExistingServicesCount
+    foreach ($serviceFact in $matchingExisting) { $excludedExistingServices[[uint32]$serviceFact.Pid] = $serviceFact.Created }
     Save-ExistingProcessSummary $existingProcessSummary
-    # Diagnostics do not grant permission to ignore any existing process.
-    # Manifest-declared services remain untouched and outside the owned set.
-    if ($matchingExisting.Count -gt 0) { Reject 'EXISTING_OFFICIAL_PROCESS_NO_PROBE' }
     Set-ProbeStage 'CONTROL_SETUP'
     [HongaiRendererCi.Native]::BeginControl()
     $controlStarted = $true
@@ -390,6 +419,7 @@ namespace HongaiRendererCi {
     $rootPid = [HongaiRendererCi.Native]::Activate(($family + '!' + [string]$app.Id), $arguments)
     Set-ProbeStage 'ACTIVATED_PROCESS_VERIFY'
     $rootFact = Get-VerifiedFact $rootPid
+    if (Test-ExcludedExistingService $rootFact) { Reject 'ACTIVATION_RETURNED_EXISTING_SERVICE' }
     if ($rootFact.Created -lt $started.ToFileTimeUtc()) { Reject 'ACTIVATION_RETURNED_EXISTING_PROCESS' }
     $owned[$rootPid] = $rootFact
     $portFile = Join-Path $probeProfile 'DevToolsActivePort'
@@ -415,6 +445,7 @@ namespace HongaiRendererCi {
                 $owner = [uint32]$listener.OwningProcess
                 if (-not $owned.ContainsKey($owner)) { Reject 'DEBUG_LISTENER_NOT_OWNED_BY_THIS_RUN' }
                 $fact = Get-VerifiedFact $owner
+                if (Test-ExcludedExistingService $fact) { Reject 'DEBUG_LISTENER_IS_EXISTING_SERVICE' }
                 if ($fact.Created -ne $owned[$owner].Created) { Reject 'DEBUG_LISTENER_PID_REUSED' }
                 if ($listenerPid -ne 0 -and $listenerPid -ne $owner) { Reject 'DEBUG_LISTENER_MULTIPLE_OWNERS' }
                 $listenerPid = $owner
@@ -423,7 +454,7 @@ namespace HongaiRendererCi {
             if (-not (Test-IsolatedArguments $rootPid $probeProfile)) { Reject 'OFFICIAL_PROCESS_DID_NOT_RETAIN_ISOLATED_FLAGS' }
             $ready = $true
             Set-ProbeStage 'READY'
-            Write-Probe @{ type='ready'; port=$port; pid=$listenerPid; signatureVerified=$true; profileIsolationVerified=$true; loopbackListenerVerified=$true }
+            Write-Probe @{ type='ready'; port=$port; pid=$listenerPid; signatureVerified=$true; profileIsolationVerified=$true; loopbackListenerVerified=$true; allowedExistingServicesCount=$allowedExistingServicesCount }
             break
         }
         Start-Sleep -Milliseconds 200
@@ -449,15 +480,17 @@ namespace HongaiRendererCi {
         try { Update-OwnedProcesses } catch { }
         if (-not $owned.ContainsKey($rootPid)) { $cleanupVerified=$false }
         foreach ($fact in @($owned.Values | Sort-Object Pid -Descending)) {
+            if (Test-ExcludedExistingService $fact) { continue }
             if ([HongaiRendererCi.Native]::TerminateOwned($fact.Pid,$fact.Created,$packageName,($packageRoot+[IO.Path]::DirectorySeparatorChar))) { $terminated++ }
         }
         Start-Sleep -Milliseconds 150
         foreach ($fact in @($owned.Values)) {
+            if (Test-ExcludedExistingService $fact) { continue }
             try { $current=[HongaiRendererCi.Native]::Read($fact.Pid);if ($current.Created -eq $fact.Created -and $current.Running) { $cleanupVerified=$false } } catch {
                 if ($null -ne (Get-Process -Id $fact.Pid -ErrorAction SilentlyContinue)) { $cleanupVerified=$false }
             }
         }
     }
-    Write-Probe @{type='finished';terminated=$terminated;cleanupVerified=$cleanupVerified}
+    Write-Probe @{type='finished';terminated=$terminated;cleanupVerified=$cleanupVerified;allowedExistingServicesCount=$allowedExistingServicesCount}
 }
 if ($null -ne $failureCode) { exit 3 }

@@ -114,6 +114,7 @@ export async function probeRenderer(port, input, evidence={}) {
     return {schema:'hongai.official-renderer-model-probe.v1',generatedUtc:new Date().toISOString(),
       source:'SIGNED_OFFICIAL_CLIENT_RENDERER_VIA_PUBLIC_CDP',executionPlatform:process.platform,executionArchitecture:process.arch,
       launchIdentityVerified:true,ownLoopbackListenerVerified:true,temporaryCiProfileConfirmed:true,
+      coveredReadPaths:['navigator.hardwareConcurrency','Intl.DateTimeFormat().resolvedOptions().timeZone','Intl.DateTimeFormat().resolvedOptions().locale'],
       model,before,after,operations,matches,changedFields,
       rendererModelReadbackAccepted:Object.values(matches).every(Boolean)&&operations.every(x=>x.status==='COMMAND_ACCEPTED')&&changedFields.length>0,
       attachedAfterStartup:true,firstLaunchAllReadsCovered:false,nativeHardwareReadsCovered:false,nativeGraphicsEmulated:false,

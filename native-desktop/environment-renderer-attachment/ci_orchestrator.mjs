@@ -46,7 +46,7 @@ async function main(){
     // Deliberately select a different supported renderer core count/zone to
     // establish actual mutation, rather than treating a coincidental match
     // with the host's default as proof of model adoption.
-    model.hardware.cpu.logicalCores=3; model.regional.timeZone='America/New_York';model.regional.locale='en-US';
+    model.hardware.cpu.physicalCores=2;model.hardware.cpu.logicalCores=2;model.revision+=1;model.regional.timeZone='America/New_York';model.regional.locale='en-US';
     probe=await probeRenderer(launch.port,model,launch);
     if(!probe.rendererModelReadbackAccepted)throw Error('ACTUAL_RENDERER_MODEL_READBACK_NOT_ACCEPTED');
   }catch(error){failure=error;}finally{
@@ -61,7 +61,9 @@ async function main(){
   const sd=lastError?.startupDiagnostics;
   const startupDiagnostics=sd?Object.fromEntries(['stdoutBytesObserved','stderrBytesObserved','capturedBytes','captureLimitBytes','captureTruncated','pipesReachedEOF','observedLimitReached','rawTextExported'].filter(k=>typeof sd[k]==='boolean'||Number.isInteger(sd[k])&&sd[k]>=0&&sd[k]<=2097152).map(k=>[k,sd[k]])):null;
   if(startupDiagnostics)startupDiagnostics.codes=Array.isArray(sd.codes)?sd.codes.filter(x=>typeof x==='string'&&/^[A-Z0-9_]{1,100}$/.test(x)).slice(0,12):[];
-  await writeFile(join(output,'launcher-outcome.json'),JSON.stringify({cleanupAccepted,exitCode:cleanup?.code??null,signal:cleanup?.signal??null,readyReceived:ready,lastErrorCode:lastError?symbolic(lastError.code):null,phase:lastError?.phase?symbolic(lastError.phase):lastError?.stage?symbolic(lastError.stage):null,startupMethod:lastError?.startupMethod?symbolic(lastError.startupMethod):null,officialProcessExit,startupDiagnostics},null,2)+'\n');
+  const le=lastError?.launchServicesError;
+  const launchServicesError=le&&typeof le.nativeErrorDomain==='string'&&/^[A-Z0-9_]{1,32}$/.test(le.nativeErrorDomain)&&Number.isInteger(le.nativeErrorCode)&&Math.abs(le.nativeErrorCode)<=2147483647?{domain:le.nativeErrorDomain,code:le.nativeErrorCode}:null;
+  await writeFile(join(output,'launcher-outcome.json'),JSON.stringify({cleanupAccepted,exitCode:cleanup?.code??null,signal:cleanup?.signal??null,readyReceived:ready,lastErrorCode:lastError?symbolic(lastError.code):null,phase:lastError?.phase?symbolic(lastError.phase):lastError?.stage?symbolic(lastError.stage):null,startupMethod:lastError?.startupMethod?symbolic(lastError.startupMethod):null,officialProcessExit,startupDiagnostics,launchServicesError},null,2)+'\n');
   if(failure)throw failure;
   if(!cleanupAccepted)throw Error(lastError?symbolic(lastError.code):'OWNED_CI_CLEANUP_NOT_CONFIRMED');
   console.log(JSON.stringify({source:probe.source,rendererModelReadbackAccepted:true,launcherSessionAccepted:true,fullEnvironmentAccepted:false}));

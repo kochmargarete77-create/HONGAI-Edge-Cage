@@ -57,9 +57,10 @@ static_audit = load_static_audit()
 
 
 class ProbeError(Exception):
-    def __init__(self, code):
+    def __init__(self, code, details=None):
         super().__init__(code)
         self.code = code
+        self.details = details
 
 
 def fail(code):
@@ -83,6 +84,28 @@ def default_profile_candidates(home):
 
 def default_profile_absent(candidates):
     return not any(path.exists() or path.is_symlink() for path in candidates)
+
+
+def parse_control_message(data):
+    if not data:
+        return "EOF"
+    if len(data) > 4096 or data.strip() not in (b"stop", b'{"action":"stop"}', b'{"type":"stop"}'):
+        fail("PROBE_CONTROL_MESSAGE_NOT_ALLOWED")
+    return "CONTROL"
+
+
+def poll_control():
+    # Our orchestrator pipe only; the official application's stdin is untouched.
+    with selectors.DefaultSelector() as selector:
+        selector.register(sys.stdin.buffer, selectors.EVENT_READ)
+        if not selector.select(0):
+            return None
+        return parse_control_message(os.read(sys.stdin.fileno(), 4097))
+
+
+def check_startup_cancellation():
+    if poll_control() is not None:
+        fail("CI_PROBE_CANCELLED_BEFORE_READY")
 
 
 def prepare_session(raw, runner_temp):
@@ -133,14 +156,14 @@ def read_endpoint(profile):
         fail("TEMP_PROFILE_ENDPOINT_UNAVAILABLE")
 
 
-def bounded_command(arguments, maximum, timeout=3):
-    if arguments[0] not in ("/bin/ps", "/usr/sbin/lsof"):
+def bounded_command(arguments, maximum, timeout=3, owned_executable=None, environment=None):
+    if arguments[0] not in ("/bin/ps", "/usr/sbin/lsof") and not (owned_executable is not None and arguments[0] == str(owned_executable)):
         fail("READ_ONLY_TOOL_NOT_ALLOWED")
     process = None
     try:
         process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, shell=False,
-                                   env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "LANG": "C"})
+                                   env=environment if owned_executable is not None and environment is not None else {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "LANG": "C"})
         deadline, output = time.monotonic() + timeout, bytearray()
         with selectors.DefaultSelector() as selector:
             os.set_blocking(process.stdout.fileno(), False)
@@ -310,6 +333,102 @@ def signed_executable(raw_app):
         fail("OFFICIAL_APP_INSPECTION_UNAVAILABLE")
 
 
+def compile_workspace_broker(session, home):
+    source = Path(__file__).resolve().with_name("mac_launch_workspace.m")
+    binary = session / "mac-launch-workspace"
+    if not source.is_file() or source.is_symlink() or binary.exists():
+        fail("TRUSTED_WORKSPACE_SOURCE_REQUIRED")
+    environment = {"HOME": str(home), "TMPDIR": str(session / "temp") + "/",
+                   "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "LANG": "C",
+                   "CLANG_MODULE_CACHE_PATH": str(session / "clang-module-cache")}
+    commands = (("/usr/bin/clang", "-fobjc-arc", "-fno-modules", "-framework", "AppKit", str(source), "-o", str(binary)),
+                ("/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", str(binary)),
+                ("/usr/bin/codesign", "--verify", "--strict", str(binary)))
+    for command in commands:
+        check_startup_cancellation()
+        try:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, cwd=session, env=environment, timeout=30,
+                                    shell=False, check=False)
+        except Exception:
+            fail("TRUSTED_WORKSPACE_BROKER_BUILD_UNAVAILABLE")
+        if result.returncode != 0:
+            fail("TRUSTED_WORKSPACE_BROKER_BUILD_FAILED")
+    if not binary.is_file() or binary.is_symlink():
+        fail("TRUSTED_WORKSPACE_BROKER_NOT_ESTABLISHED")
+    binary.chmod(0o700)
+    return binary
+
+
+def parse_workspace_handoff(data, requested_ms, observed_ms):
+    if len(data) > 4096:
+        fail("WORKSPACE_HANDOFF_LIMIT")
+    try:
+        value = json.loads(data)
+    except Exception:
+        fail("WORKSPACE_HANDOFF_INVALID")
+    if type(value) is not dict:
+        fail("WORKSPACE_HANDOFF_INVALID")
+    if value.get("type") == "error":
+        code = value.get("code")
+        safe_code = code if type(code) is str and re.fullmatch(r"[A-Z0-9_]{1,90}", code) else "WORKSPACE_HANDOFF_INVALID"
+        details = None
+        if (value.get("nativeErrorDomain") in ("NSCOCOA", "NSPOSIX", "NSOSSTATUS", "OTHER") and
+                type(value.get("nativeErrorCode")) is int and -(2**31) <= value["nativeErrorCode"] < 2**31):
+            details = {"nativeErrorDomain": value["nativeErrorDomain"], "nativeErrorCode": value["nativeErrorCode"]}
+        raise ProbeError(safe_code, details)
+    if (set(value) != {"type", "pid", "executableMatches", "bundleMatches", "launchEpochMillis"} or
+            value.get("type") != "launched" or value.get("executableMatches") is not True or
+            value.get("bundleMatches") is not True or type(value.get("pid")) is not int or value["pid"] <= 1 or
+            type(value.get("launchEpochMillis")) is not int or
+            not requested_ms - 1500 <= value["launchEpochMillis"] <= observed_ms + 1000):
+        fail("WORKSPACE_HANDOFF_IDENTITY_NOT_VERIFIED")
+    return value
+
+
+class WorkspaceApplication:
+    def __init__(self, pid, stamp):
+        self.pid, self.stamp, self.returncode = pid, stamp, None
+
+    def poll(self):
+        row = snapshot_processes().get(self.pid)
+        if row is None:
+            self.returncode = 1  # Internal liveness sentinel, never an app exit code.
+        elif row["start"] != self.stamp:
+            fail("TEST_PROCESS_IDENTITY_CHANGED")
+        return self.returncode
+
+    def wait(self, timeout=1):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.poll() is not None:
+                return
+            time.sleep(0.05)
+        fail("OWNED_APPLICATION_STILL_RUNNING")
+
+    def exit_metadata(self):
+        return {"observed": False, "exitCode": None, "signalNumber": None, "signalName": None,
+                "terminationObserved": self.returncode is not None,
+                "exitStatusSource": "NSWORKSPACE_PID_LIVENESS_NO_EXIT_STATUS"}
+
+
+def launch_workspace_application(binary, app, executable, session, home):
+    requested = int(time.time() * 1000)
+    code, output = bounded_command((str(binary), str(app), str(executable), str(session / "profile"),
+                                    str(home), str(session / "temp")), 4096, timeout=20,
+                                   owned_executable=binary,
+                                   environment={"HOME": str(home), "TMPDIR": str(session / "temp") + "/",
+                                                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "LANG": "C"})
+    handoff = parse_workspace_handoff(output, requested, int(time.time() * 1000))
+    if code != 0:
+        fail("WORKSPACE_BROKER_DID_NOT_COMPLETE")
+    rows = snapshot_processes()
+    row = rows.get(handoff["pid"])
+    if row is None or row["command"] not in (str(executable), executable.name):
+        fail("WORKSPACE_APPLICATION_PID_NOT_VERIFIED")
+    return WorkspaceApplication(handoff["pid"], row["start"])
+
+
 def emit(value):
     print(json.dumps(value, separators=(",", ":")), flush=True)
 
@@ -439,32 +558,34 @@ class StartupDiagnostics:
 
 def run_probe(raw_app, raw_session):
     require_disposable_ci(sys.platform, os.environ)
-    candidates = default_profile_candidates(Path.home())
+    check_startup_cancellation()
+    home = Path.home()
+    candidates = default_profile_candidates(home)
     if not default_profile_absent(candidates):
         fail("EXISTING_DEFAULT_CLAUDE_PROFILE_REFUSES_TEST")
     if has_claude_process(snapshot_processes()):
         fail("EXISTING_CLAUDE_PROCESS_REFUSES_TEST")
     app, executable = signed_executable(raw_app)
     session = prepare_session(raw_session, os.environ["RUNNER_TEMP"])
-    environment = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "LANG": "C",
-                   "HOME": str(session / "home"), "TMPDIR": str(session / "temp") + "/"}
-    arguments = (str(executable), "--user-data-dir=" + str(session / "profile"),
-                 "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1")
-    process, owned, failure, diagnostics = None, {}, None, None
-    phase, natural_exit, clean = "STARTING_VERIFIED_EXECUTABLE", process_exit_metadata(None), None
+    process, owned, failure, launch_error = None, {}, None, None
+    phase, natural_exit, clean = "BUILDING_TRUSTED_WORKSPACE_BROKER", process_exit_metadata(None), None
     try:
-        process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, cwd=session, env=environment,
-                                   start_new_session=True, shell=False)
-        diagnostics = StartupDiagnostics(process)
+        broker = compile_workspace_broker(session, home)
+        check_startup_cancellation()
+        phase = "REQUESTING_PUBLIC_NS_WORKSPACE_LAUNCH"
+        process = launch_workspace_application(broker, app, executable, session, home)
+        owned[process.pid] = process.stamp
         phase = "WAITING_FOR_TEMP_PROFILE_ENDPOINT"
         deadline, port = time.monotonic() + MAX_RUNTIME, None
         while time.monotonic() < deadline:
+            stop_source = poll_control()
+            if stop_source is not None:
+                phase = "STOP_REQUESTED_BEFORE_READY_BY_" + stop_source
+                fail("CI_PROBE_CANCELLED_BEFORE_READY")
             returncode = process.poll()
             if returncode is not None:
-                natural_exit = process_exit_metadata(returncode)
+                natural_exit = process.exit_metadata()
                 fail("OFFICIAL_TEST_PROCESS_EXITED")
-            diagnostics.check_limit()
             if not default_profile_absent(candidates):
                 fail("DEFAULT_CLAUDE_PROFILE_CREATED_DURING_TEST")
             rows = snapshot_processes()
@@ -492,26 +613,21 @@ def run_probe(raw_app, raw_session):
             while time.monotonic() < deadline:
                 returncode = process.poll()
                 if returncode is not None:
-                    natural_exit = process_exit_metadata(returncode)
+                    natural_exit = process.exit_metadata()
                     fail("OFFICIAL_TEST_PROCESS_EXITED")
-                diagnostics.check_limit()
                 if not default_profile_absent(candidates):
                     fail("DEFAULT_CLAUDE_PROFILE_CREATED_DURING_TEST")
                 update_owned(snapshot_processes(), process.pid, app, owned)
                 profile_budget(session)
                 if selector.select(0.2):
                     data = os.read(sys.stdin.fileno(), 4097)
-                    if not data:
-                        phase = "STOP_REQUESTED_BY_EOF"
-                        break
-                    if len(data) > 4096 or data.strip() not in (b"stop", b'{"action":"stop"}', b'{"type":"stop"}'):
-                        fail("PROBE_CONTROL_MESSAGE_NOT_ALLOWED")
-                    phase = "STOP_REQUESTED_BY_CONTROL"
+                    phase = "STOP_REQUESTED_BY_" + parse_control_message(data)
                     break
             else:
                 fail("CI_PROBE_LIFETIME_LIMIT")
     except ProbeError as error:
         failure = error.code
+        launch_error = error.details
     except Exception:
         failure = "MAC_CI_PROBE_UNAVAILABLE"
     finally:
@@ -523,9 +639,11 @@ def run_probe(raw_app, raw_session):
             if not clean:
                 failure = "TEST_PROCESS_CLEANUP_REQUIRES_REVIEW"
     emit({"type": "error" if failure else "finished", "code": failure or "OWNED_TEST_PROCESSES_STOPPED",
-          "phase": phase, "startupMethod": "DIRECT_VERIFIED_EXECUTABLE", "processExit": natural_exit,
-          "cleanupVerified": clean,
-          "startupDiagnostics": diagnostics.project_and_clear() if diagnostics is not None else None})
+          "phase": phase, "startupMethod": "PUBLIC_NS_WORKSPACE", "processExit": natural_exit,
+          "cleanupVerified": clean, "launchServicesError": launch_error,
+          "startupDiagnostics": {"observed": False, "codes": ["OFFICIAL_STDIO_NOT_OBSERVED_VIA_NS_WORKSPACE"],
+                                 "rawTextExported": False,
+                                 "interpretation": "PUBLIC_LAUNCHSERVICES_DOES_NOT_EXPOSE_APP_STDIO"}})
     return 2 if failure else 0
 
 

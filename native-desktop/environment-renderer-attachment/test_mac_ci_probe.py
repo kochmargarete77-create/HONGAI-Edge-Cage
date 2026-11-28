@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -199,6 +200,89 @@ class MacProbeTests(unittest.TestCase):
         report = capture.project_and_clear()
         self.assertTrue(report["observedLimitReached"])
         self.assertLessEqual(report["capturedBytes"], subject.MAX_STARTUP_CAPTURE)
+
+    def test_workspace_handoff_checks_real_pid_path_claim_and_launch_time(self):
+        record = {"type": "launched", "pid": 321, "executableMatches": True,
+                  "bundleMatches": True, "launchEpochMillis": 1000000}
+        self.assertEqual(subject.parse_workspace_handoff(json.dumps(record).encode(), 1000000, 1000100)["pid"], 321)
+        for key, value in (("pid", 1), ("pid", True), ("executableMatches", False),
+                           ("bundleMatches", False), ("launchEpochMillis", 1), ("launchEpochMillis", 2000000)):
+            broken = {**record, key: value}
+            self.error("WORKSPACE_HANDOFF_IDENTITY_NOT_VERIFIED", lambda broken=broken: subject.parse_workspace_handoff(json.dumps(broken).encode(), 1000000, 1000100))
+
+    def test_workspace_handoff_never_promotes_request_error(self):
+        record = {"type": "error", "code": "LAUNCHSERVICES_REQUEST_FAILED", "nativeErrorCode": -10810}
+        self.error("LAUNCHSERVICES_REQUEST_FAILED", lambda: subject.parse_workspace_handoff(json.dumps(record).encode(), 1000000, 1000100))
+
+    def test_workspace_error_keeps_only_numeric_public_error_metadata(self):
+        record = {"type": "error", "code": "LAUNCHSERVICES_REQUEST_FAILED", "nativeErrorCode": -10810,
+                  "nativeErrorDomain": "NSOSSTATUS", "rawText": "/SYNTHETIC/private https://example.test/token"}
+        with self.assertRaises(subject.ProbeError) as caught:
+            subject.parse_workspace_handoff(json.dumps(record).encode(), 1000000, 1000100)
+        self.assertEqual(caught.exception.details, {"nativeErrorCode": -10810, "nativeErrorDomain": "NSOSSTATUS"})
+        self.assertNotIn("SYNTHETIC", json.dumps(caught.exception.details))
+
+    def test_workspace_application_uses_callback_pid_not_broker_pid(self):
+        app = self.root / "Claude.app"
+        executable = app / "Contents/MacOS/Claude"
+        record = {"type": "launched", "pid": 321, "executableMatches": True,
+                  "bundleMatches": True, "launchEpochMillis": 1000000}
+        rows = {321: {"start": "stamp", "command": str(executable)}}
+        with mock.patch.object(subject.time, "time", return_value=1000), mock.patch.object(subject, "bounded_command", return_value=(0, json.dumps(record).encode())), mock.patch.object(subject, "snapshot_processes", return_value=rows):
+            result = subject.launch_workspace_application(self.root / "broker", app, executable, self.root, self.root)
+        self.assertEqual(result.pid, 321)
+        self.assertEqual(result.stamp, "stamp")
+
+    def test_workspace_callback_success_without_actual_pid_is_rejected(self):
+        record = {"type": "launched", "pid": 321, "executableMatches": True,
+                  "bundleMatches": True, "launchEpochMillis": 1000000}
+        with mock.patch.object(subject.time, "time", return_value=1000), mock.patch.object(subject, "bounded_command", return_value=(0, json.dumps(record).encode())), mock.patch.object(subject, "snapshot_processes", return_value={}):
+            self.error("WORKSPACE_APPLICATION_PID_NOT_VERIFIED", lambda: subject.launch_workspace_application(self.root / "broker", self.root / "Claude.app", self.root / "Claude.app/Contents/MacOS/Claude", self.root, self.root))
+
+    def test_workspace_process_termination_does_not_invent_exit_status(self):
+        process = subject.WorkspaceApplication(321, "stamp")
+        with mock.patch.object(subject, "snapshot_processes", return_value={}):
+            self.assertIsNotNone(process.poll())
+        evidence = process.exit_metadata()
+        self.assertTrue(evidence["terminationObserved"])
+        self.assertFalse(evidence["observed"])
+        self.assertIsNone(evidence["exitCode"])
+        self.assertIsNone(evidence["signalNumber"])
+
+    def test_workspace_compile_only_signs_its_own_new_broker(self):
+        session = subject.prepare_session(str(self.root / "session"), str(self.root))
+        commands = []
+        def fake_run(arguments, **options):
+            commands.append(arguments)
+            if arguments[0] == "/usr/bin/clang":
+                Path(arguments[-1]).write_bytes(b"synthetic fixture, never executed")
+            return SimpleNamespace(returncode=0)
+        with mock.patch.object(subject, "poll_control", return_value=None), mock.patch.object(subject.subprocess, "run", side_effect=fake_run):
+            result = subject.compile_workspace_broker(session, self.root)
+        self.assertEqual(result, session / "mac-launch-workspace")
+        self.assertEqual(len(commands), 3)
+        self.assertTrue(all(command[-1] == str(result) for command in commands[1:]))
+        self.assertTrue(all("Claude.app" not in item for command in commands[1:] for item in command))
+
+    def test_stop_and_eof_control_are_valid_before_ready(self):
+        self.assertEqual(subject.parse_control_message(b""), "EOF")
+        for value in (b"stop\n", b'{"action":"stop"}\n', b'{"type":"stop"}'):
+            self.assertEqual(subject.parse_control_message(value), "CONTROL")
+        self.error("PROBE_CONTROL_MESSAGE_NOT_ALLOWED", lambda: subject.parse_control_message(b"arbitrary command"))
+
+    def test_cancellation_before_ready_does_not_start_any_app(self):
+        for source in ("EOF", "CONTROL"):
+            with mock.patch.object(subject, "require_disposable_ci"), mock.patch.object(subject, "poll_control", return_value=source), mock.patch.object(subject.subprocess, "Popen") as start:
+                self.error("CI_PROBE_CANCELLED_BEFORE_READY", lambda: subject.run_probe("/approved/Claude.app", str(self.root / "new")))
+                start.assert_not_called()
+
+    def test_nonblocking_control_poll_does_not_read_without_event(self):
+        selector = mock.MagicMock()
+        selector.__enter__.return_value = selector
+        selector.select.return_value = []
+        with mock.patch.object(subject.selectors, "DefaultSelector", return_value=selector), mock.patch.object(subject.os, "read") as read:
+            self.assertIsNone(subject.poll_control())
+            read.assert_not_called()
 
 
 if __name__ == "__main__":
