@@ -1,0 +1,78 @@
+name: Official signed Desktop renderer model attachment
+on:
+  push:
+    branches: [native-desktop-development]
+    paths: ['native-desktop/environment-renderer-attachment/**', '.github/workflows/environment-renderer-attachment.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  official-renderer:
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025, macos-15, macos-15-intel, macos-26, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: native-desktop/environment-renderer-attachment
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      NODE_DISABLE_COMPILE_CACHE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Mac original signed Desktop renderer probe
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TMPDIR="$RUNNER_TEMP/hongai-renderer-tmp/"
+          mkdir -p "$TMPDIR" dist
+          node --test renderer_probe.test.mjs > dist/protocol-tests.txt
+          python3 -m unittest -v test_mac_ci_probe > dist/mac-launcher-tests.txt 2>&1
+          official="$(mktemp -d "$RUNNER_TEMP/hongai-official-renderer-XXXXXX")"
+          python3 ../environment-capabilities/fetch_official.py --platform mac --directory "$official" > dist/official-source.json
+          python3 ../environment-capabilities/validate_mac_archive.py "$official/Claude.zip" > dist/archive-preflight.json
+          expanded="$(mktemp -d "$official/expanded-XXXXXX")"
+          ditto -x -k "$official/Claude.zip" "$expanded"
+          export HONGAI_OFFICIAL_CI_APP="$expanded/Claude.app"
+          export HONGAI_RENDERER_SESSION="$RUNNER_TEMP/hongai-renderer-session-$GITHUB_RUN_ID-$GITHUB_JOB"
+          export HONGAI_RENDERER_EVIDENCE="$(pwd -P)/dist"
+          node ci_orchestrator.mjs
+      - name: Windows original signed registered Desktop renderer probe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:TEMP=Join-Path $env:RUNNER_TEMP 'hongai-renderer-tmp'
+          $env:TMP=$env:TEMP
+          New-Item -ItemType Directory -Path $env:TEMP,dist -Force|Out-Null
+          node --test renderer_probe.test.mjs > dist/protocol-tests.txt
+          if($LASTEXITCODE){throw 'RENDERER_PROTOCOL_TESTS_FAILED'}
+          $official=Join-Path $env:TEMP 'official'
+          New-Item -ItemType Directory -Path $official -Force|Out-Null
+          python ../environment-capabilities/fetch_official.py --platform win-x64 --directory $official > dist/official-source.json
+          if($LASTEXITCODE){throw 'OFFICIAL_PACKAGE_FETCH_FAILED'}
+          $nativePS=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          & $nativePS -NoProfile -NonInteractive -File ../environment-capabilities/windows/Audit-Msix.ps1 -PackagePath (Join-Path $official 'Claude.msix') > dist/official-signature.json
+          if($LASTEXITCODE){throw 'OFFICIAL_PACKAGE_SIGNATURE_NOT_ACCEPTED'}
+          $env:HONGAI_OFFICIAL_CI_MSIX=Join-Path $official 'Claude.msix'
+          & $nativePS -NoProfile -NonInteractive -Command '$ErrorActionPreference="Stop";$env:PSModulePath=(Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\Modules")+";"+(Join-Path $env:ProgramFiles "WindowsPowerShell\Modules");Add-AppxPackage -Path $env:HONGAI_OFFICIAL_CI_MSIX -ErrorAction Stop'
+          if($LASTEXITCODE){throw 'OFFICIAL_PACKAGE_REGISTRATION_FAILED'}
+          $env:HONGAI_OFFICIAL_CI_APP='REGISTERED_CLAUDE_MSIX'
+          $env:HONGAI_RENDERER_SESSION=Join-Path $env:RUNNER_TEMP ('hongai-renderer-session-'+$env:GITHUB_RUN_ID)
+          $env:HONGAI_RENDERER_EVIDENCE=Join-Path (Get-Location) 'dist'
+          node ci_orchestrator.mjs
+          if($LASTEXITCODE){throw 'OFFICIAL_RENDERER_MODEL_NOT_ACCEPTED'}
+      - name: Upload bounded metadata only
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: official-renderer-${{ matrix.runner }}
+          path: |
+            native-desktop/environment-renderer-attachment/dist/*.json
+            native-desktop/environment-renderer-attachment/dist/*tests.txt

@@ -1,0 +1,287 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$SessionDirectory,
+    [ValidateRange(10, 180)][int]$TimeoutSeconds = 120
+)
+
+# Disposable GitHub-hosted CI only. Do not run this against a customer machine.
+# Success proves an isolated official Electron debug listener, not native signal
+# replacement, account acceptance, or that a renderer override has been applied.
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$started = [DateTime]::UtcNow
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$owned = @{}
+$packageName = $null
+$packageRoot = $null
+$rootPid = [uint32]0
+$control = $null
+$ready = $false
+$failureCode = $null
+
+function Write-Probe([hashtable]$Value) {
+    [Console]::Out.WriteLine(($Value | ConvertTo-Json -Depth 8 -Compress))
+    [Console]::Out.Flush()
+}
+
+function Reject([string]$Code) { throw [InvalidOperationException]::new($Code) }
+
+function Assert-NotStopped {
+    if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) { Reject 'WINDOWS_RENDERER_PROBE_TIMEOUT' }
+    if ($null -ne $control -and $control.IsCompleted) { Reject 'WINDOWS_RENDERER_PROBE_CONTROL_STOPPED' }
+}
+
+function Assert-PlainDirectory([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if (-not $item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { Reject 'SESSION_DIRECTORY_NOT_PLAIN' }
+}
+
+function Get-VerifiedFact([uint32]$Id) {
+    $fact = [HongaiRendererCi.Native]::Read($Id)
+    if (-not $fact.Running -or $fact.Package -cne $packageName -or -not $fact.Image.StartsWith($packageRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { Reject 'OFFICIAL_PROCESS_IDENTITY_MISMATCH' }
+    $signature = Get-AuthenticodeSignature -LiteralPath $fact.Image
+    if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate) { Reject 'OFFICIAL_PROCESS_SIGNATURE_INVALID' }
+    $publisher = $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+    if ($publisher -cnotin @('Anthropic, PBC', 'Anthropic PBC')) { Reject 'OFFICIAL_PROCESS_PUBLISHER_INVALID' }
+    return $fact
+}
+
+function Update-OwnedProcesses {
+    if ($rootPid -eq 0) { return }
+    $processes = @(Get-CimInstance Win32_Process)
+    # Repeated passes admit grandchildren only through a previously verified
+    # parent. No global Claude/process-name kill is ever used.
+    for ($pass = 0; $pass -lt 6; $pass++) {
+        $added = $false
+        foreach ($p in $processes) {
+            $id = [uint32]$p.ProcessId
+            if ($owned.ContainsKey($id)) { continue }
+            if ($id -ne $rootPid -and -not $owned.ContainsKey([uint32]$p.ParentProcessId)) { continue }
+            try {
+                $fact = Get-VerifiedFact $id
+                if ($fact.Created -lt $started.ToFileTimeUtc()) { continue }
+                $owned[$id] = $fact
+                $added = $true
+            } catch { }
+        }
+        if (-not $added) { break }
+    }
+}
+
+function Test-IsolatedArguments([uint32]$Id, [string]$SelectedProfile) {
+    $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $Id)
+    if ($null -eq $p -or [string]::IsNullOrEmpty([string]$p.CommandLine)) { return $false }
+    $argsRead = [HongaiRendererCi.Native]::Arguments([string]$p.CommandLine)
+    $hasProfile = $false
+    $hasPort = $false
+    foreach ($arg in $argsRead) {
+        if ($arg.StartsWith('--user-data-dir=', [StringComparison]::Ordinal)) {
+            $candidate = $arg.Substring('--user-data-dir='.Length)
+            if ([IO.Path]::IsPathRooted($candidate) -and [string]::Equals([IO.Path]::GetFullPath($candidate), $SelectedProfile, [StringComparison]::OrdinalIgnoreCase)) { $hasProfile = $true }
+        }
+        if ($arg -ceq '--remote-debugging-port=0') { $hasPort = $true }
+    }
+    return ($hasProfile -and $hasPort)
+}
+
+try {
+    # A customer must never reach Add-Type/activation by invoking this helper.
+    if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or [string]::IsNullOrEmpty($env:RUNNER_TEMP)) { Reject 'CI_ONLY_GITHUB_HOSTED_WINDOWS_REQUIRED' }
+    if (-not [IO.Path]::IsPathRooted($SessionDirectory)) { Reject 'ABSOLUTE_CI_SESSION_DIRECTORY_REQUIRED' }
+    $runnerRoot = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    $session = [IO.Path]::GetFullPath($SessionDirectory).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    if (-not $session.StartsWith($runnerRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { Reject 'SESSION_MUST_BE_BENEATH_RUNNER_TEMP' }
+    Assert-PlainDirectory $runnerRoot
+    $walk = $session
+    while (-not [string]::Equals($walk, $runnerRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        if (Test-Path -LiteralPath $walk) { Assert-PlainDirectory $walk }
+        $next = [IO.Path]::GetDirectoryName($walk)
+        if ([string]::IsNullOrEmpty($next) -or $next -eq $walk) { Reject 'SESSION_ANCESTRY_INVALID' }
+        $walk = $next
+    }
+    if (-not (Test-Path -LiteralPath $session)) { [IO.Directory]::CreateDirectory($session) | Out-Null }
+    $probeProfile = Join-Path $session 'official-renderer-profile'
+    if (Test-Path -LiteralPath $probeProfile) { Reject 'CI_PROFILE_MUST_NOT_EXIST' }
+
+    $family = 'Claude_pzs8sxrjxfjjc'
+    $defaults = @(
+        (Join-Path $env:LOCALAPPDATA ('Claude-Data\' + $family)),
+        (Join-Path $env:LOCALAPPDATA ('Packages\' + $family + '\LocalCache\Roaming\Claude')),
+        (Join-Path $env:APPDATA 'Claude')
+    )
+    foreach ($candidate in $defaults) { if (Test-Path -LiteralPath $candidate) { Reject 'DEFAULT_PROFILE_PRESENT_NO_PROBE' } }
+    $pkg = Get-AppxPackage -Name Claude | Where-Object { $_.PackageFamilyName -ceq $family } | Sort-Object Version -Descending | Select-Object -First 1
+    if ($null -eq $pkg) { Reject 'OFFICIAL_REGISTERED_PACKAGE_REQUIRED' }
+    $packageName = [string]$pkg.PackageFullName
+    $packageRoot = [IO.Path]::GetFullPath([string]$pkg.InstallLocation).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    $manifest = Get-AppxPackageManifest -Package $packageName
+    $app = @($manifest.Package.Applications.Application) | Where-Object { $_.Id -ceq 'Claude' } | Select-Object -First 1
+    if ($null -eq $app) { Reject 'OFFICIAL_APPLICATION_ID_REQUIRED' }
+    $exe = [IO.Path]::GetFullPath((Join-Path $packageRoot ([string]$app.Executable)))
+    if (-not $exe.StartsWith($packageRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { Reject 'OFFICIAL_IMAGE_OUTSIDE_PACKAGE' }
+    $signature = Get-AuthenticodeSignature -LiteralPath $exe
+    if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate) { Reject 'OFFICIAL_SIGNATURE_REQUIRED' }
+    $publisher = $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+    if ($publisher -cnotin @('Anthropic, PBC', 'Anthropic PBC')) { Reject 'OFFICIAL_PUBLISHER_REQUIRED' }
+
+    Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+namespace HongaiRendererCi {
+  public sealed class Fact {
+    public uint Pid; public string Image; public string Package;
+    public long Created; public bool Running;
+  }
+  [ComImport, Guid("2E941141-7F97-4756-BA1D-9DECDE894A3D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IActivation {
+    [PreserveSig] int ActivateApplication([MarshalAs(UnmanagedType.LPWStr)] string id, [MarshalAs(UnmanagedType.LPWStr)] string args, uint options, out uint pid);
+    [PreserveSig] int ActivateForFile(IntPtr id, IntPtr items, IntPtr verb, out uint pid);
+    [PreserveSig] int ActivateForProtocol(IntPtr id, IntPtr items, out uint pid);
+  }
+  public static class Native {
+    [DllImport("ole32.dll")] static extern int CoInitializeEx(IntPtr p, uint mode);
+    [DllImport("ole32.dll")] static extern void CoUninitialize();
+    [DllImport("ole32.dll")] static extern int CoCreateInstance(ref Guid cls, IntPtr outer, uint context, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IActivation obj);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint milliseconds);
+    [DllImport("kernel32.dll", EntryPoint="QueryFullProcessImageNameW", CharSet=CharSet.Unicode, ExactSpelling=true)] static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder image, ref uint length);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)] static extern int GetPackageFullName(IntPtr h, ref uint length, StringBuilder name);
+    [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr h, out long created, out long exited, out long kernel, out long user);
+    [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr h, uint code);
+    [DllImport("shell32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)] static extern IntPtr CommandLineToArgvW(string command, out int count);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+    public static uint Activate(string id, string arguments) {
+      int init=CoInitializeEx(IntPtr.Zero, 0);
+      if (init<0 && init!=unchecked((int)0x80010106)) throw new InvalidOperationException("APPMODEL_COM_INITIALIZATION_FAILED");
+      IActivation manager=null;
+      try {
+        Guid cls=new Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C");
+        Guid iid=new Guid("2E941141-7F97-4756-BA1D-9DECDE894A3D");
+        int hr=CoCreateInstance(ref cls, IntPtr.Zero, 4, ref iid, out manager);
+        if(hr<0 || manager==null) throw new InvalidOperationException("APPMODEL_MANAGER_UNAVAILABLE");
+        uint pid; hr=manager.ActivateApplication(id, arguments, 2, out pid);
+        if(hr<0 || pid==0) throw new InvalidOperationException("APPMODEL_ACTIVATION_FAILED");
+        return pid;
+      } finally { if(manager!=null) Marshal.FinalReleaseComObject(manager); if(init>=0) CoUninitialize(); }
+    }
+    static Fact ReadHandle(IntPtr h, uint pid) {
+      Fact fact=new Fact(); fact.Pid=pid;
+      if(WaitForSingleObject(h,0)!=258) throw new InvalidOperationException("PROCESS_NOT_RUNNING");
+      uint length=32768; StringBuilder image=new StringBuilder((int)length);
+      if(!QueryFullProcessImageName(h,0,image,ref length)) throw new InvalidOperationException("PROCESS_IMAGE_UNAVAILABLE");
+      fact.Image=image.ToString();
+      length=0; int rc=GetPackageFullName(h,ref length,null);
+      if(rc!=122 || length<2 || length>32768) throw new InvalidOperationException("PROCESS_PACKAGE_UNAVAILABLE");
+      StringBuilder package=new StringBuilder((int)length);
+      if(GetPackageFullName(h,ref length,package)!=0) throw new InvalidOperationException("PROCESS_PACKAGE_UNAVAILABLE");
+      fact.Package=package.ToString(); long exit,kernel,user;
+      if(!GetProcessTimes(h,out fact.Created,out exit,out kernel,out user)) throw new InvalidOperationException("PROCESS_TIME_UNAVAILABLE");
+      fact.Running=WaitForSingleObject(h,0)==258; return fact;
+    }
+    public static Fact Read(uint pid) {
+      IntPtr h=OpenProcess(0x00101000,false,pid);
+      if(h==IntPtr.Zero) throw new InvalidOperationException("PROCESS_HANDLE_UNAVAILABLE");
+      try{return ReadHandle(h,pid);}finally{CloseHandle(h);}
+    }
+    public static bool TerminateOwned(uint pid,long created,string package,string prefix) {
+      IntPtr h=OpenProcess(0x00101001,false,pid);
+      if(h==IntPtr.Zero) return false;
+      try { Fact f=ReadHandle(h,pid); if(f.Created!=created || f.Package!=package || !f.Image.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)) return false; return TerminateProcess(h,0); }
+      catch {return false;} finally{CloseHandle(h);}
+    }
+    public static string[] Arguments(string command) {
+      int count; IntPtr block=CommandLineToArgvW(command,out count);
+      if(block==IntPtr.Zero || count<1 || count>256) throw new InvalidOperationException("COMMAND_LINE_UNAVAILABLE");
+      try {string[] args=new string[count];for(int i=0;i<count;i++)args[i]=Marshal.PtrToStringUni(Marshal.ReadIntPtr(block,i*IntPtr.Size));return args;}finally{LocalFree(block);}
+    }
+  }
+}
+'@ | Out-Null
+
+    # Abort if a genuine process already belongs to this package. An existing
+    # singleton must never be captured or killed by a probe.
+    foreach ($p in @(Get-CimInstance Win32_Process)) {
+        try {
+            $fact = [HongaiRendererCi.Native]::Read([uint32]$p.ProcessId)
+            if ($fact.Package -ceq $packageName) { Reject 'EXISTING_OFFICIAL_PROCESS_NO_PROBE' }
+        } catch {
+            if ($_.Exception.Message -eq 'EXISTING_OFFICIAL_PROCESS_NO_PROBE') { throw }
+        }
+    }
+    $control = [Console]::In.ReadLineAsync()
+    Assert-NotStopped
+    [IO.Directory]::CreateDirectory($probeProfile) | Out-Null
+    Assert-PlainDirectory $probeProfile
+    $arguments = '--user-data-dir="' + $probeProfile + '" --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 --no-first-run'
+    $rootPid = [HongaiRendererCi.Native]::Activate(($family + '!' + [string]$app.Id), $arguments)
+    $rootFact = Get-VerifiedFact $rootPid
+    if ($rootFact.Created -lt $started.ToFileTimeUtc()) { Reject 'ACTIVATION_RETURNED_EXISTING_PROCESS' }
+    $owned[$rootPid] = $rootFact
+    $portFile = Join-Path $probeProfile 'DevToolsActivePort'
+    $startupDeadline = [Math]::Min(45, $TimeoutSeconds - 2)
+    while ($clock.Elapsed.TotalSeconds -lt $startupDeadline) {
+        Assert-NotStopped
+        Update-OwnedProcesses
+        foreach ($candidate in $defaults) { if (Test-Path -LiteralPath $candidate) { Reject 'DEFAULT_PROFILE_CREATED_FLAGS_NOT_HONORED' } }
+        if (Test-Path -LiteralPath $portFile) {
+            $item = Get-Item -LiteralPath $portFile -Force
+            if ($item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or $item.Length -gt 4096) { Reject 'DEBUG_PORT_FILE_INVALID' }
+            $lines = @([IO.File]::ReadAllLines($portFile))
+            $port = 0
+            if ($lines.Count -lt 2 -or -not [int]::TryParse($lines[0], [ref]$port) -or $port -lt 1 -or $port -gt 65535 -or $lines[1] -cnotmatch '^/devtools/browser/[A-Za-z0-9-]+$') { Reject 'DEBUG_PORT_FILE_INVALID' }
+            $listeners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+            if ($listeners.Count -eq 0) { Start-Sleep -Milliseconds 200; continue }
+            $listenerPid = [uint32]0
+            foreach ($listener in $listeners) {
+                if ($listener.LocalAddress -cnotin @('127.0.0.1', '::1')) { Reject 'DEBUG_LISTENER_NOT_LOOPBACK' }
+                $owner = [uint32]$listener.OwningProcess
+                if (-not $owned.ContainsKey($owner)) { Reject 'DEBUG_LISTENER_NOT_OWNED_BY_THIS_RUN' }
+                $fact = Get-VerifiedFact $owner
+                if ($fact.Created -ne $owned[$owner].Created) { Reject 'DEBUG_LISTENER_PID_REUSED' }
+                if ($listenerPid -ne 0 -and $listenerPid -ne $owner) { Reject 'DEBUG_LISTENER_MULTIPLE_OWNERS' }
+                $listenerPid = $owner
+            }
+            if (-not (Test-IsolatedArguments $rootPid $probeProfile)) { Reject 'OFFICIAL_PROCESS_DID_NOT_RETAIN_ISOLATED_FLAGS' }
+            $ready = $true
+            Write-Probe @{ type='ready'; port=$port; pid=$listenerPid; signatureVerified=$true; profileIsolationVerified=$true; loopbackListenerVerified=$true }
+            break
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not $ready) { Reject 'OFFICIAL_DEBUG_FLAGS_OR_PROFILE_NOT_AVAILABLE' }
+    while ($true) {
+        if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) { Reject 'WINDOWS_RENDERER_PROBE_TIMEOUT' }
+        if ($control.IsCompleted) {
+            $command = $control.GetAwaiter().GetResult()
+            if ($null -eq $command -or $command -ceq 'stop') { break }
+            Reject 'WINDOWS_RENDERER_PROBE_UNKNOWN_CONTROL'
+        }
+        Update-OwnedProcesses
+        Start-Sleep -Milliseconds 200
+    }
+} catch {
+    $failureCode = [string]$_.Exception.Message
+    if ($failureCode -cnotmatch '^[A-Z0-9_]{1,100}$') { $failureCode='WINDOWS_RENDERER_PROBE_REJECTED' }
+    Write-Probe @{type='error';code=$failureCode}
+} finally {
+    $terminated = 0
+    $cleanupVerified = $true
+    if ($rootPid -ne 0) {
+        try { Update-OwnedProcesses } catch { }
+        if (-not $owned.ContainsKey($rootPid)) { $cleanupVerified=$false }
+        foreach ($fact in @($owned.Values | Sort-Object Pid -Descending)) {
+            if ([HongaiRendererCi.Native]::TerminateOwned($fact.Pid,$fact.Created,$packageName,($packageRoot+[IO.Path]::DirectorySeparatorChar))) { $terminated++ }
+        }
+        Start-Sleep -Milliseconds 150
+        foreach ($fact in @($owned.Values)) {
+            try { $current=[HongaiRendererCi.Native]::Read($fact.Pid);if ($current.Created -eq $fact.Created -and $current.Running) { $cleanupVerified=$false } } catch {
+                if ($null -ne (Get-Process -Id $fact.Pid -ErrorAction SilentlyContinue)) { $cleanupVerified=$false }
+            }
+        }
+    }
+    Write-Probe @{type='finished';terminated=$terminated;cleanupVerified=$cleanupVerified}
+}
+if ($null -ne $failureCode) { exit 3 }

@@ -1,0 +1,60 @@
+import {spawn} from 'node:child_process';
+import {mkdir,readFile,writeFile} from 'node:fs/promises';
+import {resolve,join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {probeRenderer} from './renderer_probe.mjs';
+
+const directory=fileURLToPath(new URL('.',import.meta.url));
+const output=resolve(process.env.HONGAI_RENDERER_EVIDENCE??'');
+let helper,ready=false,probe,terminal=false,buffer='',bytes=0,evidenceAllowed=false;
+const symbolic = value => /^[A-Z0-9_]{1,100}$/.test(value??'')?value:'CI_PROBE_FAILED';
+async function main(){
+  if(process.env.GITHUB_ACTIONS!=='true'||process.env.RUNNER_ENVIRONMENT!=='github-hosted'||!process.env.HONGAI_RENDERER_EVIDENCE)throw Error('DISPOSABLE_NATIVE_CI_ONLY');
+  if(output!==resolve(directory,'dist'))throw Error('OWNED_CI_EVIDENCE_DIRECTORY_REQUIRED');
+  evidenceAllowed=true;
+  await mkdir(output,{recursive:true});
+  const session=resolve(process.env.HONGAI_RENDERER_SESSION??'');
+  if(!process.env.HONGAI_RENDERER_SESSION||!process.env.HONGAI_OFFICIAL_CI_APP)throw Error('EXPLICIT_CI_PATHS_REQUIRED');
+  const args=process.platform==='darwin'?[join(directory,'mac_ci_probe.py'),process.env.HONGAI_OFFICIAL_CI_APP,session]:['-NoProfile','-NonInteractive','-File',join(directory,'windows_ci_probe.ps1'),'-SessionDirectory',session];
+  const program=process.platform==='darwin'?'python3':join(process.env.WINDIR,'System32','WindowsPowerShell','v1.0','powershell.exe');
+  helper=spawn(program,args,{shell:false,windowsHide:true,stdio:['pipe','pipe','pipe']});
+  let readyResolve,readyReject; const isReady=new Promise((resolve,reject)=>{readyResolve=resolve;readyReject=reject;});
+  helper.stdout.setEncoding('utf8');
+  helper.stdout.on('data',data=>{
+    bytes+=Buffer.byteLength(data);if(bytes>32768){readyReject(Error('LAUNCHER_OUTPUT_LIMIT'));helper.stdin.end();return;}
+    buffer+=data;
+    for(;;){const end=buffer.indexOf('\n');if(end<0)break;const line=buffer.slice(0,end);buffer=buffer.slice(end+1);let event;
+      try{event=JSON.parse(line);}catch{readyReject(Error('LAUNCHER_OUTPUT_NOT_SYMBOLIC_JSON'));helper.stdin.end();return;}
+      if(event.type==='ready'){if(ready){readyReject(Error('LAUNCHER_DUPLICATE_READY'));return;}ready=true;readyResolve(event);}
+      if(event.type==='error'){terminal=true;readyReject(Error(symbolic(event.code)));}
+      if(event.type==='finished')terminal=true;
+    }
+  });
+  // Native stderr may contain package paths or client diagnostics. Do not
+  // persist or display it; the helper emits only bounded symbolic errors.
+  helper.stderr.on('data',()=>{});
+  helper.once('error',()=>readyReject(Error('NATIVE_CI_HELPER_UNAVAILABLE')));
+  helper.once('close',()=>{if(!ready)readyReject(Error('NATIVE_CI_HELPER_ENDED_BEFORE_READY'));});
+  const timer=setTimeout(()=>readyReject(Error('NATIVE_CI_READY_TIMEOUT')),60000);
+  try{
+    const launch=await isReady;
+    const model=JSON.parse(await readFile(new URL('./fixtures/'+(process.platform==='win32'?'windows-x64.json':process.arch==='arm64'?'macos-arm64.json':'macos-x64.json'),import.meta.url),'utf8'));
+    // Deliberately select a different supported renderer core count/zone to
+    // establish actual mutation, rather than treating a coincidental match
+    // with the host's default as proof of model adoption.
+    model.hardware.cpu.logicalCores=3; model.regional.timeZone='America/New_York';model.regional.locale='en-US';
+    probe=await probeRenderer(launch.port,model,launch);
+    await writeFile(join(output,'official-renderer-model-probe.json'),JSON.stringify(probe,null,2)+'\n',{flag:'wx'});
+    if(!probe.rendererModelReadbackAccepted)throw Error('ACTUAL_RENDERER_MODEL_READBACK_NOT_ACCEPTED');
+    console.log(JSON.stringify({source:probe.source,rendererModelReadbackAccepted:true,fullEnvironmentAccepted:false}));
+  }finally{clearTimeout(timer);helper.stdin.end('stop\n');}
+  const stopped=helper.exitCode!==null||helper.signalCode!==null||await Promise.race([new Promise(resolve=>helper.once('close',()=>resolve(true))),new Promise(resolve=>setTimeout(()=>resolve(false),20000))]);
+  if(!stopped||!terminal)throw Error('OWNED_CI_CLEANUP_NOT_CONFIRMED');
+}
+
+try{await main();}catch(error){
+  if(helper?.stdin.writable)helper.stdin.end('stop\n');
+  const report={schema:'hongai.official-renderer-probe-failure.v1',generatedUtc:new Date().toISOString(),status:'NOT_ACCEPTED',code:symbolic(error.message),readyReceived:ready,rendererReportSaved:Boolean(probe),fullEnvironmentAccepted:false};
+  if(evidenceAllowed){await mkdir(output,{recursive:true});await writeFile(join(output,'renderer-probe-failure.json'),JSON.stringify(report,null,2)+'\n');}
+  console.error(JSON.stringify(report));process.exitCode=2;
+}

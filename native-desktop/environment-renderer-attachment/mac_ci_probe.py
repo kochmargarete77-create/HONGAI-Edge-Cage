@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""Disposable GitHub macOS-only signed-app debugger startup/cleanup helper.
+
+No CDP commands, page content, credentials, client code changes, or host network
+changes. stdout is a small JSON-lines control channel, never raw app/tool output.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import selectors
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+MAX_RUNTIME = 90
+MAX_PROFILE_BYTES = 256 * 1024 * 1024
+MAX_PROFILE_ENTRIES = 4096
+MAX_PROCESS_OUTPUT = 1024 * 1024
+PROJECT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT / "native-capability-audit"))
+import audit_macos_app as static_audit
+
+
+class ProbeError(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def fail(code):
+    raise ProbeError(code)
+
+
+def require_disposable_ci(platform, environment):
+    if (platform != "darwin" or environment.get("GITHUB_ACTIONS") != "true" or
+            environment.get("RUNNER_OS") != "macOS" or
+            environment.get("RUNNER_ENVIRONMENT") != "github-hosted"):
+        fail("DISPOSABLE_GITHUB_HOSTED_MACOS_REQUIRED")
+    if not environment.get("RUNNER_TEMP"):
+        fail("CI_RUNNER_TEMP_REQUIRED")
+
+
+def default_profile_candidates(home):
+    return (home / "Library/Application Support/Claude",
+            home / "Library/Application Support/Claude-Data",
+            home / "Library/Containers/com.anthropic.claudefordesktop")
+
+
+def default_profile_absent(candidates):
+    return not any(path.exists() or path.is_symlink() for path in candidates)
+
+
+def prepare_session(raw, runner_temp):
+    path = Path(raw)
+    try:
+        if not path.is_absolute() or path.exists() or path.is_symlink():
+            fail("NEW_ABSOLUTE_CI_SESSION_REQUIRED")
+        approved = Path(runner_temp).resolve(strict=True)
+        parent = path.parent.resolve(strict=True)
+        parent.relative_to(approved)
+        target = parent / path.name
+        target.mkdir(mode=0o700)
+        for name in ("profile", "home", "temp"):
+            (target / name).mkdir(mode=0o700)
+        return target
+    except ProbeError:
+        raise
+    except Exception:
+        fail("CI_SESSION_DIRECTORY_NOT_APPROVED")
+
+
+def read_endpoint(profile):
+    path = profile / "DevToolsActivePort"
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or not 1 <= info.st_size <= 4096:
+            fail("TEMP_PROFILE_ENDPOINT_INVALID")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as file:
+            opened = os.fstat(file.fileno())
+            if (info.st_dev, info.st_ino, info.st_size) != (opened.st_dev, opened.st_ino, opened.st_size):
+                fail("TEMP_PROFILE_ENDPOINT_CHANGED")
+            data = file.read(4097)
+        if len(data) != info.st_size:
+            fail("TEMP_PROFILE_ENDPOINT_INVALID")
+        rows = data.decode("ascii").splitlines()
+        if len(rows) != 2 or not re.fullmatch(r"[0-9]{1,5}", rows[0]) or not re.fullmatch(r"/devtools/browser/[A-Za-z0-9-]{1,128}", rows[1]):
+            fail("TEMP_PROFILE_ENDPOINT_INVALID")
+        port = int(rows[0])
+        if not 1024 <= port <= 65535:
+            fail("TEMP_PROFILE_ENDPOINT_INVALID")
+        return port
+    except FileNotFoundError:
+        return None
+    except ProbeError:
+        raise
+    except Exception:
+        fail("TEMP_PROFILE_ENDPOINT_UNAVAILABLE")
+
+
+def bounded_command(arguments, maximum, timeout=3):
+    if arguments[0] not in ("/bin/ps", "/usr/sbin/lsof"):
+        fail("READ_ONLY_TOOL_NOT_ALLOWED")
+    process = None
+    try:
+        process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, shell=False,
+                                   env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "LANG": "C"})
+        deadline, output = time.monotonic() + timeout, bytearray()
+        with selectors.DefaultSelector() as selector:
+            os.set_blocking(process.stdout.fileno(), False)
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    fail("READ_ONLY_TOOL_TIMED_OUT")
+                for key, _ in selector.select(min(remaining, 0.2)):
+                    try:
+                        data = os.read(key.fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    if not data:
+                        selector.unregister(key.fileobj)
+                    elif len(output) + len(data) > maximum:
+                        fail("READ_ONLY_TOOL_OUTPUT_LIMIT")
+                    else:
+                        output.extend(data)
+            code = process.wait(timeout=max(0.01, deadline - time.monotonic()))
+        return code, bytes(output)
+    except ProbeError:
+        raise
+    except Exception:
+        fail("READ_ONLY_TOOL_UNAVAILABLE")
+    finally:
+        if process is not None:
+            if process.poll() is None:
+                process.kill()
+                try:
+                    process.wait(timeout=2)
+                except Exception:
+                    pass
+            process.stdout.close()
+
+
+def parse_processes(data):
+    if len(data) > MAX_PROCESS_OUTPUT:
+        fail("PROCESS_OBSERVATION_LIMIT")
+    result = {}
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        parts = line.split(None, 8)
+        if len(parts) != 9 or not all(value.isdecimal() for value in parts[:3]):
+            continue
+        pid, parent, group = (int(value) for value in parts[:3])
+        if pid > 1:
+            result[pid] = {"parent": parent, "group": group,
+                           "start": " ".join(parts[3:8]), "command": parts[8]}
+    return result
+
+
+def snapshot_processes():
+    code, data = bounded_command(("/bin/ps", "-axo", "pid=,ppid=,pgid=,lstart=,comm="), MAX_PROCESS_OUTPUT)
+    if code != 0:
+        fail("PROCESS_OBSERVATION_UNAVAILABLE")
+    return parse_processes(data)
+
+
+def has_claude_process(rows):
+    return any(Path(row["command"]).name == "Claude" or
+               Path(row["command"]).name.startswith("Claude Helper") for row in rows.values())
+
+
+def update_owned(rows, group, bundle, owned):
+    for pid, row in rows.items():
+        if row["group"] == group or row["command"].startswith(str(bundle) + "/"):
+            old = owned.get(pid)
+            if old is not None and old != row["start"]:
+                fail("TEST_PROCESS_IDENTITY_CHANGED")
+            owned[pid] = row["start"]
+
+
+def verify_listener(data, port, rows, owned):
+    if len(data) > 32768:
+        fail("LISTENER_OBSERVATION_LIMIT")
+    pid, listeners = None, []
+    for line in data.decode("ascii", errors="replace").splitlines():
+        if re.fullmatch(r"p[0-9]+", line):
+            pid = int(line[1:])
+        elif line.startswith("n"):
+            if line[1:] != "127.0.0.1:" + str(port):
+                fail("DEBUG_LISTENER_NOT_EXCLUSIVELY_IPV4_LOOPBACK")
+            if pid not in rows or owned.get(pid) != rows[pid]["start"]:
+                fail("DEBUG_LISTENER_NOT_OWNED_BY_TEST")
+            listeners.append(pid)
+    return bool(listeners)
+
+
+def profile_budget(session):
+    total, entries = 0, 0
+    pending = [session]
+    while pending:
+        directory = pending.pop()
+        try:
+            if directory.is_symlink():
+                fail("TEST_SESSION_DIRECTORY_CHANGED")
+            paths = os.scandir(directory)
+        except FileNotFoundError:
+            continue
+        with paths:
+            for entry in paths:
+                entries += 1
+                if entries > MAX_PROFILE_ENTRIES:
+                    fail("TEST_SESSION_ENTRY_LIMIT")
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(Path(entry.path))
+                elif stat.S_ISREG(info.st_mode):
+                    total += info.st_size
+                    if total > MAX_PROFILE_BYTES:
+                        fail("TEST_SESSION_STORAGE_LIMIT")
+    return total
+
+
+def cleanup_owned(process, bundle, owned):
+    # Never global-pkill Claude. Only this fresh CI invocation's recorded group
+    # and exact start-time-matching descendants of its unique bundle are stopped.
+    for sig, seconds in ((signal.SIGTERM, 4), (signal.SIGKILL, 2)):
+        process.poll()
+        rows = snapshot_processes()
+        update_owned(rows, process.pid, bundle, owned)
+        targets = [pid for pid, stamp in owned.items() if pid in rows and rows[pid]["start"] == stamp]
+        for pid in sorted(targets, key=lambda value: value == process.pid):
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            process.poll()  # Reap our direct child rather than count its zombie.
+            rows = snapshot_processes()
+            if not any(pid in rows and rows[pid]["start"] == stamp for pid, stamp in owned.items()):
+                try:
+                    process.wait(timeout=1)
+                except Exception:
+                    pass
+                return True
+            time.sleep(0.1)
+    return False
+
+
+def signed_executable(raw_app):
+    try:
+        app = Path(raw_app)
+        if not app.is_absolute() or app.is_symlink() or app.suffix != ".app":
+            fail("ABSOLUTE_SIGNED_OFFICIAL_APP_REQUIRED")
+        app = app.resolve(strict=True)
+        info_path, info_stat = static_audit._inside_file(app, "Contents/Info.plist", static_audit.PLIST_LIMIT)
+        with static_audit._open_regular(info_path, info_stat) as file:
+            info = plistlib.loads(file.read(static_audit.PLIST_LIMIT + 1))
+        name = info.get("CFBundleExecutable")
+        if info.get("CFBundleIdentifier") != static_audit.BUNDLE_ID or not isinstance(name, str) or not name or name in (".", "..") or any(char in name for char in "/\\\r\n\0"):
+            fail("OFFICIAL_APP_IDENTITY_INVALID")
+        executable, _ = static_audit._inside_file(app, "Contents/MacOS/" + name, static_audit.MAX_EXECUTABLE_BYTES)
+        code, _, _ = static_audit._run_bounded((static_audit.TOOL, "--verify", "--deep", "--strict", "-R=" + static_audit.REQUIREMENT, str(app)), 30)
+        if code != 0:
+            fail("OFFICIAL_APP_SIGNATURE_NOT_VERIFIED")
+        return app, executable
+    except ProbeError:
+        raise
+    except Exception:
+        fail("OFFICIAL_APP_INSPECTION_UNAVAILABLE")
+
+
+def emit(value):
+    print(json.dumps(value, separators=(",", ":")), flush=True)
+
+
+def run_probe(raw_app, raw_session):
+    require_disposable_ci(sys.platform, os.environ)
+    candidates = default_profile_candidates(Path.home())
+    if not default_profile_absent(candidates):
+        fail("EXISTING_DEFAULT_CLAUDE_PROFILE_REFUSES_TEST")
+    if has_claude_process(snapshot_processes()):
+        fail("EXISTING_CLAUDE_PROCESS_REFUSES_TEST")
+    app, executable = signed_executable(raw_app)
+    session = prepare_session(raw_session, os.environ["RUNNER_TEMP"])
+    environment = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "LANG": "C",
+                   "HOME": str(session / "home"), "TMPDIR": str(session / "temp") + "/"}
+    arguments = (str(executable), "--user-data-dir=" + str(session / "profile"),
+                 "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1")
+    process, owned, failure = None, {}, None
+    try:
+        process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, cwd=session, env=environment,
+                                   start_new_session=True, shell=False)
+        deadline, port = time.monotonic() + MAX_RUNTIME, None
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                fail("OFFICIAL_TEST_PROCESS_EXITED")
+            if not default_profile_absent(candidates):
+                fail("DEFAULT_CLAUDE_PROFILE_CREATED_DURING_TEST")
+            rows = snapshot_processes()
+            update_owned(rows, process.pid, app, owned)
+            profile_budget(session)
+            port = read_endpoint(session / "profile")
+            if port is not None:
+                code, listeners = bounded_command(("/usr/sbin/lsof", "-nP", "-iTCP:" + str(port), "-sTCP:LISTEN", "-Fpn"), 32768)
+                if code == 0:
+                    rows = snapshot_processes()
+                    update_owned(rows, process.pid, app, owned)
+                    if verify_listener(listeners, port, rows, owned):
+                        break
+            time.sleep(0.2)
+        else:
+            fail("PUBLIC_DEBUG_FLAG_OR_TEMP_PROFILE_NOT_ESTABLISHED")
+        if not default_profile_absent(candidates):
+            fail("DEFAULT_CLAUDE_PROFILE_CREATED_DURING_TEST")
+        emit({"type": "ready", "port": port, "pid": process.pid,
+              "signatureVerified": True, "profileIsolationVerified": True,
+              "loopbackListenerVerified": True})
+        with selectors.DefaultSelector() as selector:
+            selector.register(sys.stdin.buffer, selectors.EVENT_READ)
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    fail("OFFICIAL_TEST_PROCESS_EXITED")
+                if not default_profile_absent(candidates):
+                    fail("DEFAULT_CLAUDE_PROFILE_CREATED_DURING_TEST")
+                update_owned(snapshot_processes(), process.pid, app, owned)
+                profile_budget(session)
+                if selector.select(0.2):
+                    data = os.read(sys.stdin.fileno(), 4097)
+                    if not data:
+                        break
+                    if len(data) > 4096 or data.strip() not in (b"stop", b'{"action":"stop"}', b'{"type":"stop"}'):
+                        fail("PROBE_CONTROL_MESSAGE_NOT_ALLOWED")
+                    break
+            else:
+                fail("CI_PROBE_LIFETIME_LIMIT")
+    except ProbeError as error:
+        failure = error.code
+    except Exception:
+        failure = "MAC_CI_PROBE_UNAVAILABLE"
+    finally:
+        if process is not None:
+            try:
+                clean = cleanup_owned(process, app, owned)
+            except Exception:
+                clean = False
+            if not clean:
+                failure = "TEST_PROCESS_CLEANUP_REQUIRES_REVIEW"
+    emit({"type": "error" if failure else "finished", "code": failure or "OWNED_TEST_PROCESSES_STOPPED"})
+    return 2 if failure else 0
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    try:
+        if len(args) != 2:
+            fail("USAGE_APP_AND_NEW_CI_SESSION_REQUIRED")
+        return run_probe(*args)
+    except ProbeError as error:
+        emit({"type": "error", "code": error.code})
+        return 2
+    except Exception:
+        emit({"type": "error", "code": "MAC_CI_PROBE_UNAVAILABLE"})
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
