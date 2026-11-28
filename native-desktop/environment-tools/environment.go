@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const environmentVersion = "0.3.3-environment-preview"
+const environmentVersion = "0.3.4-environment-preview"
 
 type EnvironmentSettings struct {
 	Version                 int    `json:"version"`
