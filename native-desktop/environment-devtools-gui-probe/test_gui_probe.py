@@ -246,6 +246,32 @@ class GuiProbeFixtures(unittest.TestCase):
         report["uiDiagnostics"].update(manualAccessibilityOriginalReadStatus="UNSUPPORTED", manualAccessibilityOriginalValue="UNKNOWN")
         self.assertEqual(self.parse(report)["status"], "NOT_ACCEPTED")
 
+    def test_native_process_policy_receipt_is_explicitly_synthetic_and_complete(self):
+        value = {"schema": "hongai.gui-process-policy-fixtures.v1", "source": "SYNTHETIC_FIXED_FIXTURE",
+                 "status": "PASS", "checks": 12, "code": "PROCESS_POLICY_FIXTURES_PASSED"}
+        self.assertEqual(subject.parse_process_policy_fixtures(json.dumps(value).encode()), value)
+        for key, item in (("source", "REAL_OBSERVATION"), ("status", "FAIL"), ("checks", 11),
+                          ("checks", "12"), ("code", "PROCESS_SNAPSHOT_TIME_LIMIT")):
+            with self.subTest(key=key, item=item):
+                self.error("NATIVE_PROCESS_POLICY_FIXTURE_RECEIPT_INVALID",
+                           lambda key=key, item=item: subject.parse_process_policy_fixtures(json.dumps({**value, key: item}).encode()))
+        self.error("NATIVE_PROCESS_POLICY_FIXTURE_RECEIPT_INVALID",
+                   lambda: subject.parse_process_policy_fixtures(json.dumps({**value, "rawProcesses": []}).encode()))
+
+    def test_native_process_policy_receipt_rejects_duplicates_and_unbounded_output(self):
+        for value in (b'{"checks":12,"checks":12}', b"not-json", b"x" * 1025):
+            self.error("NATIVE_PROCESS_POLICY_FIXTURE_RECEIPT_INVALID", lambda value=value: subject.parse_process_policy_fixtures(value))
+
+    def test_process_scope_diagnostics_do_not_export_pid_parent_path_or_host_processes(self):
+        subject.validate_ui_diagnostics({"processSnapshotMode": "OWNED_SUBTREE", "processSnapshotBasicCount": 1000,
+                                         "processSnapshotPreciseCandidateCount": 4})
+        subject.validate_ui_diagnostics({"processSnapshotMode": "FULL_BUNDLE_PREFILTER", "processSnapshotBasicCount": None,
+                                         "processSnapshotPreciseCandidateCount": 4})
+        self.error("NATIVE_GUI_UI_DIAGNOSTIC_FIELD_NOT_ALLOWED",
+                   lambda: subject.validate_ui_diagnostics({"rawProcesses": [{"pid": 123, "path": "SYNTHETIC_PRIVATE"}]}))
+        self.error("NATIVE_GUI_UI_DIAGNOSTIC_ENUM_INVALID",
+                   lambda: subject.validate_ui_diagnostics({"processSnapshotMode": "ALL_HOST_PATHS_CANONICALIZED"}))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -53,6 +53,7 @@ UI_COUNT_KEYS = {
     "otherTitleCount", "newDevToolsCandidateCount", "enabledDevToolsMenuItemCount",
     "newOwnedWindowCount", "panelsTabGroupCount", "panelsConsoleTabCount", "panelsCompanionTabCount",
     "devToolsCustomizeButtonCount", "consolePromptCount", "consoleOutputStructureCount",
+    "processSnapshotBasicCount", "processSnapshotPreciseCandidateCount",
 }
 UI_AX_STATUSES = {"OBSERVED", "NO_VALUE", "UNSUPPORTED", "API_DISABLED", "CANNOT_COMPLETE", "OTHER_AX_ERROR", "EMPTY", "LIMIT"}
 UI_ENUMS = {
@@ -62,6 +63,7 @@ UI_ENUMS = {
     "devToolsMenuActionStatus": UI_AX_STATUSES,
     "consoleTabActionStatus": UI_AX_STATUSES,
     "devToolsStructureMode": {"NOT_IDENTIFIED", "DIRECT_CONSOLE_STRUCTURE", "PANELS_CONTROLS_STRUCTURE"},
+    "processSnapshotMode": {"FULL_BUNDLE_PREFILTER", "OWNED_SUBTREE"},
     "manualAccessibilitySettableStatus": UI_AX_STATUSES,
     "manualAccessibilityOriginalReadStatus": UI_AX_STATUSES | {"TYPE_NOT_BOOLEAN"},
     "manualAccessibilityReadbackStatus": UI_AX_STATUSES | {"TYPE_NOT_BOOLEAN"},
@@ -323,6 +325,30 @@ def validate_manual_accessibility_evidence(value):
                 value.get("manualAccessibilityRestoreReadbackMatches") is True):
             return
     fail("NATIVE_GUI_MANUAL_ACCESSIBILITY_EVIDENCE_INCOMPLETE")
+
+
+def parse_process_policy_fixtures(data):
+    """Only validates our native synthetic selector-test receipt, never live evidence."""
+    if type(data) is not bytes or len(data) > 1024:
+        fail("NATIVE_PROCESS_POLICY_FIXTURE_RECEIPT_INVALID")
+    def pairs(items):
+        value = {}
+        for key, item in items:
+            if key in value:
+                fail("NATIVE_PROCESS_POLICY_FIXTURE_RECEIPT_INVALID")
+            value[key] = item
+        return value
+    try:
+        value = json.loads(data, object_pairs_hook=pairs)
+    except ProbeError:
+        raise
+    except Exception:
+        fail("NATIVE_PROCESS_POLICY_FIXTURE_RECEIPT_INVALID")
+    expected = {"schema": "hongai.gui-process-policy-fixtures.v1", "source": "SYNTHETIC_FIXED_FIXTURE",
+                "status": "PASS", "checks": 12, "code": "PROCESS_POLICY_FIXTURES_PASSED"}
+    if type(value) is not dict or value != expected or type(value.get("checks")) is not int:
+        fail("NATIVE_PROCESS_POLICY_FIXTURE_RECEIPT_INVALID")
+    return value
 
 
 def compile_broker(session, home):

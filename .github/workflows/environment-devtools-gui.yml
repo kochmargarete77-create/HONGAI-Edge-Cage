@@ -17,6 +17,19 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Native synthetic process selection and ownership fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          fixture_dir="$(mktemp -d "$RUNNER_TEMP/hongai-process-policy-fixture-XXXXXX")"
+          export TMPDIR="$fixture_dir/"
+          if ! /usr/bin/clang -fobjc-arc -fno-modules -framework AppKit -framework ApplicationServices -framework CoreGraphics -lproc gui_probe.m -o "$fixture_dir/process-policy-fixture" >"$fixture_dir/build.log" 2>&1; then
+            head -c 16384 "$fixture_dir/build.log" >&2
+            exit 1
+          fi
+          "$fixture_dir/process-policy-fixture" --snapshot-policy-fixtures >dist/gui-process-policy-fixtures.json
+          python3 -c 'from pathlib import Path; from run_gui_probe import parse_process_policy_fixtures; parse_process_policy_fixtures(Path("dist/gui-process-policy-fixtures.json").read_bytes())'
       - name: Use normal signed official client and current broker permissions
         shell: bash
         run: |

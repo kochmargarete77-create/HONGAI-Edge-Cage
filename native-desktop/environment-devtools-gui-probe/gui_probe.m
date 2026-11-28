@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/proc_info.h>
 #include <time.h>
 #include <unistd.h>
@@ -48,15 +49,28 @@ static void Pause(double seconds) {
     }
 }
 static NSString *Canonical(NSString *path) { return [[NSURL fileURLWithPath:path] URLByResolvingSymlinksInPath].path; }
-static NSDictionary *Process(pid_t pid) {
+static NSDictionary *BasicProcess(pid_t pid) {
     struct proc_bsdinfo info;
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)) return nil;
+    return @{@"parent": @(info.pbi_ppid), @"seconds": @(info.pbi_start_tvsec), @"micros": @(info.pbi_start_tvusec)};
+}
+static NSString *RawProcessPath(pid_t pid) {
     char path[PROC_PIDPATHINFO_MAXSIZE];
-    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info) ||
-        proc_pidpath(pid, path, sizeof(path)) <= 0) return nil;
+    if (proc_pidpath(pid, path, sizeof(path)) <= 0) return nil;
     NSString *value = [[NSString alloc] initWithUTF8String:path];
-    if (!value) return nil;
-    return @{@"parent": @(info.pbi_ppid), @"seconds": @(info.pbi_start_tvsec),
-             @"micros": @(info.pbi_start_tvusec), @"path": Canonical(value)};
+    return value;
+}
+static BOOL SameBasic(NSDictionary *one, NSDictionary *two) {
+    return one && two && [one[@"seconds"] isEqual:two[@"seconds"]] && [one[@"micros"] isEqual:two[@"micros"]];
+}
+static NSDictionary *Process(pid_t pid) {
+    NSDictionary *before = BasicProcess(pid);
+    NSString *raw = before ? RawProcessPath(pid) : nil;
+    if (!raw) return nil;
+    NSString *path = Canonical(raw); // Only exact root/owned/candidate identities reach here.
+    NSDictionary *after = BasicProcess(pid);
+    if (!path || !SameBasic(before, after) || ![raw isEqualToString:RawProcessPath(pid)]) return nil;
+    return @{@"parent": before[@"parent"], @"seconds": before[@"seconds"], @"micros": before[@"micros"], @"path": path};
 }
 static BOOL Same(NSDictionary *one, NSDictionary *two) {
     return one && two && [one[@"seconds"] isEqual:two[@"seconds"]] &&
@@ -65,7 +79,37 @@ static BOOL Same(NSDictionary *one, NSDictionary *two) {
 static BOOL InsideBundle(NSDictionary *process) {
     return [process[@"path"] hasPrefix:[BundlePath stringByAppendingString:@"/"]];
 }
-static NSDictionary<NSNumber *, NSDictionary *> *Snapshot(void) {
+static BOOL RawBundleCandidate(NSString *path) {
+    return path && ([path isEqualToString:ExecutablePath] || [path hasPrefix:[BundlePath stringByAppendingString:@"/"]]);
+}
+static BOOL NotBefore(NSDictionary *child, NSDictionary *parent) {
+    unsigned long long cs = [child[@"seconds"] unsignedLongLongValue], ps = [parent[@"seconds"] unsignedLongLongValue];
+    return cs > ps || (cs == ps && [child[@"micros"] unsignedLongLongValue] >= [parent[@"micros"] unsignedLongLongValue]);
+}
+static NSSet<NSNumber *> *CandidatePIDs(NSDictionary<NSNumber *, NSDictionary *> *rows, NSDictionary *known) {
+    // Pure selection: BSD identity/parent only. No NSURL/filesystem work here.
+    NSMutableDictionary<NSNumber *, NSMutableArray *> *children = [NSMutableDictionary dictionary];
+    for (NSNumber *pid in rows) {
+        NSNumber *parent = rows[pid][@"parent"];
+        if (!children[parent]) children[parent] = [NSMutableArray array];
+        [children[parent] addObject:pid];
+    }
+    NSMutableSet *selected = [NSMutableSet setWithArray:known.allKeys];
+    NSMutableArray *queue = [NSMutableArray array];
+    NSMutableSet *visited = [NSMutableSet set];
+    for (NSNumber *pid in known) if (SameBasic(known[pid], rows[pid])) { [queue addObject:pid]; [visited addObject:pid]; }
+    for (NSUInteger index = 0; index < queue.count; index++) {
+        if (queue.count > 4096) Fail(@"PROCESS_CANDIDATE_LIMIT");
+        NSNumber *parent = queue[index];
+        for (NSNumber *pid in children[parent]) {
+            if ([visited containsObject:pid] || !NotBefore(rows[pid], rows[parent])) continue;
+            [visited addObject:pid]; [selected addObject:pid]; [queue addObject:pid];
+        }
+    }
+    if (selected.count > 4096) Fail(@"PROCESS_CANDIDATE_LIMIT");
+    return selected;
+}
+static NSDictionary<NSNumber *, NSDictionary *> *Snapshot(BOOL fullBundleSweep) {
     int capacity = proc_listallpids(NULL, 0);
     if (capacity < 0 || capacity > 32768) Fail(@"PROCESS_SNAPSHOT_LIMIT");
     capacity += 128;
@@ -73,15 +117,36 @@ static NSDictionary<NSNumber *, NSDictionary *> *Snapshot(void) {
     if (!pids) Fail(@"PROCESS_SNAPSHOT_UNAVAILABLE");
     int count = proc_listallpids(pids, capacity * (int)sizeof(pid_t));
     if (count < 0 || count >= capacity) { free(pids); Fail(@"PROCESS_SNAPSHOT_UNAVAILABLE"); }
-    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    NSMutableDictionary *basic = [NSMutableDictionary dictionary];
     double end = Now() + 3;
     for (int i = 0; i < count; i++) {
         if ((i % 32) == 0 && Now() >= end) { free(pids); Fail(@"PROCESS_SNAPSHOT_TIME_LIMIT"); }
         if (pids[i] <= 1) continue;
-        NSDictionary *entry = Process(pids[i]);
-        if (entry) result[@(pids[i])] = entry;
+        NSDictionary *entry = BasicProcess(pids[i]);
+        if (entry) basic[@(pids[i])] = entry;
     }
-    free(pids); return result;
+    free(pids);
+    NSMutableSet *candidates = [CandidatePIDs(basic, Owned ?: @{}) mutableCopy];
+    // A full sweep is required at preflight/handoff/cleanup. Kernel path strings
+    // filter bundle candidates; unrelated paths are never canonicalized.
+    if (fullBundleSweep) for (NSNumber *pid in basic) {
+        if (Now() >= end) Fail(@"PROCESS_SNAPSHOT_TIME_LIMIT");
+        if (![candidates containsObject:pid] && RawBundleCandidate(RawProcessPath(pid.intValue))) [candidates addObject:pid];
+        if (candidates.count > 4096) Fail(@"PROCESS_CANDIDATE_LIMIT");
+    }
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    for (NSNumber *pid in candidates) {
+        if (Now() >= end) Fail(@"PROCESS_SNAPSHOT_TIME_LIMIT");
+        NSDictionary *entry = Process(pid.intValue);
+        if (entry) result[pid] = entry;
+        else if (BasicProcess(pid.intValue)) Fail(@"PROCESS_CANDIDATE_IDENTITY_NOT_OBSERVED");
+    }
+    if (UIDiagnostics) {
+        UIDiagnostics[@"processSnapshotMode"] = fullBundleSweep ? @"FULL_BUNDLE_PREFILTER" : @"OWNED_SUBTREE";
+        UIDiagnostics[@"processSnapshotBasicCount"] = basic.count <= 4096 ? @(basic.count) : NSNull.null;
+        UIDiagnostics[@"processSnapshotPreciseCandidateCount"] = @(candidates.count);
+    }
+    return result;
 }
 static void Track(NSDictionary<NSNumber *, NSDictionary *> *rows) {
     for (NSNumber *pid in Owned.allKeys) {
@@ -102,18 +167,20 @@ static void Track(NSDictionary<NSNumber *, NSDictionary *> *rows) {
 static void Liveness(void) {
     Check(); NSDictionary *current = Process(RootPID);
     if (!Same(Owned[@(RootPID)], current)) {
-        Report[@"rootTerminationObserved"] = B(current == nil);
-        for (NSNumber *pid in Snapshot()) {
-            NSDictionary *candidate = Process(pid.intValue);
-            if (!Owned[pid] && [candidate[@"path"] isEqual:ExecutablePath]) Fail(@"PROCESS_HANDOFF_UNRESOLVED");
+        BOOL exists = BasicProcess(RootPID) != nil;
+        Report[@"rootTerminationObserved"] = B(!exists);
+        NSDictionary *rows = Snapshot(YES);
+        for (NSNumber *pid in rows) {
+            if (!Owned[pid] && [rows[pid][@"path"] isEqual:ExecutablePath]) Fail(@"PROCESS_HANDOFF_UNRESOLVED");
         }
-        Fail(current ? @"OWNED_PROCESS_IDENTITY_CHANGED" : @"OFFICIAL_GUI_PROCESS_EXITED");
+        Fail(exists ? @"OWNED_PROCESS_IDENTITY_CHANGED" : @"OFFICIAL_GUI_PROCESS_EXITED");
     }
-    Track(Snapshot());
+    Track(Snapshot(NO));
 }
 static void RequireAXOwner(AXUIElementRef element) {
     Check(); pid_t pid = 0;
     if (!element || AXUIElementGetPid(element, &pid) != kAXErrorSuccess || pid <= 1 ||
+        !Owned[@(pid)] ||
         !Same(Owned[@(pid)], Process(pid))) Fail(@"AX_ELEMENT_OWNER_NOT_VERIFIED");
 }
 static id AX(AXUIElementRef element, CFStringRef attribute) {
@@ -242,6 +309,7 @@ static BOOL AXOwned(AXUIElementRef element) {
     pid_t pid = 0;
     return element && CFGetTypeID(element) == AXUIElementGetTypeID() &&
            AXUIElementGetPid(element, &pid) == kAXErrorSuccess && pid > 1 &&
+           Owned[@(pid)] &&
            Same(Owned[@(pid)], Process(pid));
 }
 static NSArray *WindowSnapshot(AXUIElementRef appAX) {
@@ -279,7 +347,7 @@ static void WindowServerDiagnostics(void) {
     NSUInteger total = 0, visible = 0;
     for (NSDictionary *entry in rows) {
         Check(); NSNumber *pid = entry[(__bridge id)kCGWindowOwnerPID];
-        if (![pid isKindOfClass:NSNumber.class] || !Same(Owned[pid], Process(pid.intValue))) continue;
+        if (![pid isKindOfClass:NSNumber.class] || !Owned[pid] || !Same(Owned[pid], Process(pid.intValue))) continue;
         total++;
         NSNumber *layer = entry[(__bridge id)kCGWindowLayer], *onscreen = entry[(__bridge id)kCGWindowIsOnscreen];
         if ([layer isKindOfClass:NSNumber.class] && layer.integerValue == 0 &&
@@ -599,13 +667,13 @@ static BOOL Cleanup(void) {
     if (!RootPID) return !LaunchRequested; // An unfinished request is not verified cleanup.
     @try {
         for (NSUInteger round = 0; round < 2; round++) {
-            NSDictionary *rows = Snapshot(); Track(rows);
+            NSDictionary *rows = Snapshot(YES); Track(rows);
             NSMutableArray *order = [Owned.allKeys mutableCopy];
             [order removeObject:@(RootPID)]; [order addObject:@(RootPID)];
             for (NSNumber *pid in order) if (Same(Owned[pid], rows[pid])) kill(pid.intValue, round ? SIGKILL : SIGTERM);
             double end = Now() + (round ? 2 : 4);
             while (Now() < end) {
-                BOOL remaining = NO; rows = Snapshot();
+                BOOL remaining = NO; rows = Snapshot(YES);
                 for (NSNumber *pid in Owned) if (Same(Owned[pid], rows[pid])) remaining = YES;
                 if (!remaining) {
                     for (NSDictionary *entry in rows.allValues) if (InsideBundle(entry)) return NO;
@@ -617,8 +685,67 @@ static BOOL Cleanup(void) {
     } @catch (NSException *error) { (void)error; return NO; }
     return NO;
 }
+static int ProcessPolicyFixtures(void) {
+    // Synthetic dictionaries only: no process inspection, GUI, account, or app launch.
+    NSUInteger checks = 0; NSString *code = @"PROCESS_POLICY_FIXTURES_PASSED";
+    @try {
+        if (!Env(@"GITHUB_ACTIONS", @"true") || !Env(@"RUNNER_OS", @"macOS") || !Env(@"RUNNER_ENVIRONMENT", @"github-hosted"))
+            Fail(@"DISPOSABLE_GITHUB_MACOS_CI_REQUIRED");
+        BundlePath = @"/SYNTHETIC/Claude.app"; ExecutablePath = [BundlePath stringByAppendingString:@"/Contents/MacOS/Claude"];
+        NSDictionary *(^basic)(NSUInteger, NSUInteger) = ^NSDictionary *(NSUInteger parent, NSUInteger seconds) {
+            return @{@"parent": @(parent), @"seconds": @(seconds), @"micros": @0};
+        };
+        NSDictionary *root = @{ @"parent": @1, @"seconds": @10, @"micros": @0, @"path": ExecutablePath };
+        NSDictionary *known = @{@100: root};
+        NSSet *selected = CandidatePIDs(@{@100: basic(1, 10), @101: basic(100, 11), @102: basic(101, 12)}, known);
+        if (![selected isEqualToSet:[NSSet setWithArray:@[@100, @101, @102]]]) Fail(@"PROCESS_POLICY_SYNTHETIC_FIXTURE_FAILED"); checks++;
+        NSMutableDictionary *many = [@{@100: basic(1, 10)} mutableCopy];
+        for (NSUInteger i = 1000; i < 11000; i++) many[@(i)] = basic(1, 1);
+        if (CandidatePIDs(many, known).count != 1) Fail(@"PROCESS_POLICY_SYNTHETIC_FIXTURE_FAILED"); checks++;
+        if (CandidatePIDs(@{@100: basic(1, 20), @101: basic(100, 21)}, known).count != 1)
+            Fail(@"PROCESS_POLICY_SYNTHETIC_FIXTURE_FAILED"); checks++;
+        if (CandidatePIDs(@{@100: basic(1, 10), @101: basic(100, 9)}, known).count != 1)
+            Fail(@"PROCESS_POLICY_SYNTHETIC_FIXTURE_FAILED"); checks++;
+        if (CandidatePIDs(@{@100: basic(1, 10), @101: basic(999, 11)}, known).count != 1)
+            Fail(@"PROCESS_POLICY_SYNTHETIC_FIXTURE_FAILED"); checks++;
+        if (CandidatePIDs(@{@100: basic(1, 10), @101: basic(1, 11)}, @{@100: root, @101: basic(100, 11)}).count != 2)
+            Fail(@"PROCESS_POLICY_SYNTHETIC_FIXTURE_FAILED"); checks++;
+        if (CandidatePIDs(@{@100: basic(101, 10), @101: basic(100, 10)}, known).count != 2)
+            Fail(@"PROCESS_POLICY_SYNTHETIC_FIXTURE_FAILED"); checks++;
+        if (RawBundleCandidate(@"/SYNTHETIC/Claude.app-other/Contents/MacOS/Claude") ||
+            !RawBundleCandidate(@"/SYNTHETIC/Claude.app/Contents/Frameworks/Helper"))
+            Fail(@"PROCESS_POLICY_SYNTHETIC_FIXTURE_FAILED"); checks++;
+        Owned = [known mutableCopy];
+        NSDictionary *outside = @{@"parent": @100, @"seconds": @11, @"micros": @0, @"path": @"/SYNTHETIC/unrelated"};
+        Track(@{@100: root, @101: outside});
+        if (Owned.count != 1) Fail(@"PROCESS_POLICY_SYNTHETIC_FIXTURE_FAILED"); checks++;
+        NSDictionary *inside = @{@"parent": @100, @"seconds": @11, @"micros": @0,
+                                  @"path": @"/SYNTHETIC/Claude.app/Contents/Frameworks/Helper"};
+        Track(@{@100: root, @101: inside});
+        if (Owned.count != 2) Fail(@"PROCESS_POLICY_SYNTHETIC_FIXTURE_FAILED"); checks++;
+        BOOL rejected = NO;
+        @try { Track(@{@100: @{@"parent": @1, @"seconds": @20, @"micros": @0, @"path": ExecutablePath}}); }
+        @catch (NSException *error) { rejected = [error.reason isEqualToString:@"OWNED_PROCESS_IDENTITY_CHANGED"]; }
+        if (!rejected) Fail(@"PROCESS_POLICY_SYNTHETIC_FIXTURE_FAILED"); checks++;
+        NSMutableDictionary *tooMany = [@{@100: basic(1, 10)} mutableCopy];
+        for (NSUInteger i = 1000; i < 5097; i++) tooMany[@(i)] = basic(100, 11);
+        rejected = NO;
+        @try { CandidatePIDs(tooMany, known); }
+        @catch (NSException *error) { rejected = [error.reason isEqualToString:@"PROCESS_CANDIDATE_LIMIT"]; }
+        if (!rejected) Fail(@"PROCESS_POLICY_SYNTHETIC_FIXTURE_FAILED"); checks++;
+    } @catch (NSException *error) {
+        code = [error.name isEqualToString:@"ProbeFailure"] ? error.reason : @"PROCESS_POLICY_FIXTURE_UNAVAILABLE";
+    }
+    BOOL passed = checks == 12 && [code isEqualToString:@"PROCESS_POLICY_FIXTURES_PASSED"];
+    NSDictionary *value = @{@"schema": @"hongai.gui-process-policy-fixtures.v1", @"source": @"SYNTHETIC_FIXED_FIXTURE",
+                            @"status": passed ? @"PASS" : @"FAIL", @"checks": @(checks), @"code": code};
+    NSData *output = [NSJSONSerialization dataWithJSONObject:value options:0 error:NULL];
+    if (output) fwrite(output.bytes, 1, output.length, stdout);
+    fputc('\n', stdout); return passed ? 0 : 2;
+}
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc == 2 && strcmp(argv[1], "--snapshot-policy-fixtures") == 0) return ProcessPolicyFixtures();
         Report = [@{@"schema": @"hongai.official-devtools-gui-probe.v1", @"source": @"PUBLIC_BUILTIN_DEVTOOLS_GUI",
                     @"status": @"NOT_ACCEPTED", @"phase": @"PREFLIGHT", @"code": @"NOT_STARTED",
                     @"permissionsScope": @"CURRENT_GUI_BROKER_ONLY", @"permissionsCheckedHere": @NO,
@@ -655,7 +782,7 @@ int main(int argc, const char *argv[]) {
             Report[@"screenCaptureAccess"] = B(CGPreflightScreenCaptureAccess());
             Report[@"permissionsCheckedHere"] = @YES;
             if (!ax || !events) Fail(@"OWN_GUI_PERMISSIONS_NOT_AVAILABLE");
-            for (NSDictionary *entry in Snapshot().allValues) if (InsideBundle(entry)) Fail(@"EXISTING_OFFICIAL_PROCESS_REFUSES_GUI_TEST");
+            for (NSDictionary *entry in Snapshot(YES).allValues) if (InsideBundle(entry)) Fail(@"EXISTING_OFFICIAL_PROCESS_REFUSES_GUI_TEST");
             NSBundle *bundle = [NSBundle bundleWithPath:BundlePath];
             if (![bundle.bundleIdentifier isEqualToString:@"com.anthropic.claudefordesktop"] ||
                 ![Canonical(bundle.executablePath) isEqualToString:ExecutablePath]) Fail(@"OFFICIAL_APPLICATION_IDENTITY_MISMATCH");

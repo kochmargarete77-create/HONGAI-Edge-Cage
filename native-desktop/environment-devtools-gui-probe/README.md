@@ -56,6 +56,16 @@ PYTHONDONTWRITEBYTECODE=1 python3 native-devtools-gui-probe/run_gui_probe.py \
 
 finally 在原 PID/启动身份仍相同时，恢复本轮修改前的已读布尔并复核读回；取消或阶段超时也执行这条有界恢复路径。恢复读回不一致就不能宣称成功；进程已结束只记录无存活进程态，不伪造已恢复。该布尔读回匹配不等于证明完整内部 AX mode 的所有位已还原，最终仍须精确清理本轮进程。本轮继续只读 Stage1，不改时区，也不扩大原生硬件/MCP/账号业务覆盖。启用后若结构仍不可识别，此候选仍未验收，不继续猜其他属性或快捷键。
 
+## 进程发现性能修复与归属边界
+
+第四轮真实 CI 已确认公开 AX 属性请求与原布尔恢复成功，但探针自身 `PROCESS_SNAPSHOT_TIME_LIMIT` 阻断了后续观察。原实现每次存活检查都解析全机所有可读执行路径及符号链接，容易把无关进程的文件系统耗时引入本轮实验；这类工具超时不能解释成官方平台不支持。
+
+- 高频扫描先只读取 BSD PID 的启动身份和父关系；精确路径及 canonical 处理仅用于 root、已 owned 身份及从相同启动身份扩出的候选子树。父 PID 相同但父身份已复用时不扩展；子进程启动早于父进程也不认关系。候选不是自动 owned，仍需原精确路径、bundle 范围及已验证父身份共同成立。
+- root 每次存活检查、每个 AX 对象所有者检查仍核对 PID、启动时刻和精确路径。精读前后再次核对 BSD 身份与 kernel 原始路径；存活但路径/身份无法确认时明确失败，不能当已退出。
+- 初检、handoff 检查、退出清理仍做全局 kernel 路径预筛，再只精读匹配本轮 bundle 或已 owned 的候选。其他程序路径不做 canonical；窗口计数诊断也先排除非 owned PID。全局最多32768个初始 PID、4096个候选和原3秒扫描期限保持不变，未知 handoff 不继承归属、不杀未知实例。退出仍精确清理 owned 并拒绝把未知存活 bundle 实例记成已清理。
+- `uiDiagnostics` 仅新增 `processSnapshotMode` 和两个计数；计数超出本协议上限时为 null，不导出 PID、父关系、执行路径或其他程序名。
+- 同一 `.m` 文件提供 `--snapshot-policy-fixtures`：只处理合成字典，不读取真实进程、不启动 app，不用 AX/TCC。CI 先编译该文件运行12项 native 合成检查，再进行官方 app 实验。检查涵盖10000个无关进程不进入精读候选、子树、PID复用、旧时间戳、孤儿/重挂父关系、循环、bundle前缀边界、外部子进程不adopt、精确身份变化拒绝和候选上限。其独立 receipt 永远标 `SYNTHETIC_FIXED_FIXTURE`，不冒充真实进程验证。
+
 输出 schema `hongai.official-devtools-gui-probe.v1`。`settingsWritten`、`devToolsOpened`、`targetIdentified`、`metadataReadbackAccepted`、`cleanupVerified` 分开。成功状态仅 `READ_ONLY_RENDERER_METADATA_OBSERVED`；原生硬件/helper/MCP/账号业务/首次启动覆盖/完整环境始终 false。该阶段不做 Sensors/Protocol Monitor 时区覆盖，后续必须在真实只读接入成功后另行实现与验收，不能把 `restored=false` 解释成已完成复原。
 
 ## 纯测试
