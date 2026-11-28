@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const environmentVersion = "0.3.4-environment-preview"
+const environmentVersion = "0.3.5-environment-preview"
 
 type EnvironmentSettings struct {
 	Version                 int    `json:"version"`
@@ -29,13 +29,14 @@ type EnvironmentSettings struct {
 	HostAssessmentConfirmed bool   `json:"hostAssessmentConfirmed"`
 }
 type EnvironmentReceipt struct {
-	Schema          string `json:"schema"`
-	Version         string `json:"version"`
-	Root            string `json:"root"`
-	Runtime         string `json:"runtime"`
-	RuntimeSHA      string `json:"runtimeSha256"`
-	PreviousRuntime string `json:"previousRuntime,omitempty"`
-	CreatedUTC      string `json:"createdUtc"`
+	Schema          string                             `json:"schema"`
+	Version         string                             `json:"version"`
+	Root            string                             `json:"root"`
+	Runtime         string                             `json:"runtime"`
+	RuntimeSHA      string                             `json:"runtimeSha256"`
+	PreviousRuntime string                             `json:"previousRuntime,omitempty"`
+	CreatedUTC      string                             `json:"createdUtc"`
+	RuntimeCapacity *EnvironmentRuntimeCapacityReceipt `json:"runtimeCapacity,omitempty"`
 }
 type OfficialClient struct {
 	Installed        bool   `json:"installed"`
@@ -108,6 +109,12 @@ func environmentRoot(p string, create bool) (string, error) {
 	if filepath.Dir(p) == p || len(filepath.Base(p)) < 4 {
 		return "", errors.New("DEDICATED_ENVIRONMENT_DIRECTORY_REQUIRED")
 	}
+	// Refuse an unowned shared root before any owner record or ACL write, rather
+	// than waiting for the capacity catalog to reject it after hardening. Keep
+	// verified legacy installations readable for their existing runtime path.
+	if !validEnvironmentOwner(p) && !environmentDedicatedDirectoryAllowed(p) {
+		return "", errors.New("DEDICATED_ENVIRONMENT_DIRECTORY_REQUIRED")
+	}
 	if _, e := realPath(filepath.Dir(p), true); e != nil {
 		return "", e
 	}
@@ -129,10 +136,17 @@ func environmentRoot(p string, create bool) (string, error) {
 			return owner.Root, nil
 		}
 	}
+	if e = environmentNewRootHomeIdentityCheck(resolved); e != nil {
+		return "", e
+	}
 	return resolved, nil
 }
 
 func installEnvironment(root, self string) (EnvironmentReceipt, error) {
+	return installEnvironmentWithRuntimeCopy(root, self, environmentRuntimeCopyOptions{})
+}
+
+func installEnvironmentWithRuntimeCopy(root, self string, copyOptions environmentRuntimeCopyOptions) (EnvironmentReceipt, error) {
 	var empty EnvironmentReceipt
 	if e := assertCustomerIdentity(); e != nil {
 		return empty, e
@@ -209,15 +223,12 @@ func installEnvironment(root, self string) (EnvironmentReceipt, error) {
 		return old, nil
 	}
 	stage := filepath.Join(root, "runtime-"+randomName())
-	if e = os.Mkdir(stage, 0700); e != nil {
-		return empty, errors.New("ENVIRONMENT_RUNTIME_STAGE_CREATE_FAILED")
-	}
 	name := "hongai-environment"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
 	target := filepath.Join(stage, name)
-	h, e := copyRuntime(self, target)
+	h, capacityReceipt, e := copyEnvironmentRuntimeCapacity(root, self, target, sourceSHA, old, copyOptions)
 	if e != nil {
 		return empty, e
 	}
@@ -227,7 +238,7 @@ func installEnvironment(root, self string) (EnvironmentReceipt, error) {
 	if h != sourceSHA {
 		return empty, errors.New("ENVIRONMENT_RUNTIME_SOURCE_CHANGED")
 	}
-	r := EnvironmentReceipt{Schema: "hongai.environment-install.v1", Version: environmentVersion, Root: root, Runtime: target, RuntimeSHA: h, PreviousRuntime: old.Runtime, CreatedUTC: time.Now().UTC().Format(time.RFC3339)}
+	r := EnvironmentReceipt{Schema: "hongai.environment-install.v1", Version: environmentVersion, Root: root, Runtime: target, RuntimeSHA: h, PreviousRuntime: old.Runtime, CreatedUTC: time.Now().UTC().Format(time.RFC3339), RuntimeCapacity: capacityReceipt}
 	encoded, _ := json.MarshalIndent(r, "", "  ")
 	if e = atomicReplace(receiptPath, encoded); e != nil {
 		return empty, e
@@ -394,6 +405,19 @@ func removeEnvironment(root string) (map[string]any, error) {
 			return nil, errors.New("ENVIRONMENT_LINK_REQUIRES_MANUAL_REVIEW")
 		}
 		name := entry.Name()
+		if name == environmentCapacityBootstrapFile {
+			control, err := environmentCapacityControlRoot(root)
+			if err != nil || !validEnvironmentCapacityBootstrap(root, control) {
+				return nil, errors.New("ENVIRONMENT_CAPACITY_BOOTSTRAP_REQUIRES_REVIEW_BEFORE_UNINSTALL")
+			}
+			continue
+		}
+		if name == environmentCapacityBindingFile {
+			if _, err := loadEnvironmentCapacityBinding(root); err != nil {
+				return nil, errors.New("ENVIRONMENT_CAPACITY_BINDING_REQUIRES_REVIEW_BEFORE_UNINSTALL")
+			}
+			continue
+		}
 		if environmentCleanupProtectionName(name) {
 			if !validEnvironmentCleanupFile(root, name) {
 				return nil, errors.New("CLEANUP_PROTECTION_CONFLICT_REVIEW_REQUIRED")

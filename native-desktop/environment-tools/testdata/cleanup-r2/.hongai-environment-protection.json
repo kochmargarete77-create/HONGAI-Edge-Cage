@@ -1,0 +1,58 @@
+{
+  "schema": "hongai.environment-cleanup-protection.v1",
+  "version": 1,
+  "owner": "HONGAI_NATIVE_ENVIRONMENT_WORKBENCH",
+  "revision": "2026-11-28.r2",
+  "budget": {
+    "scope": "HONGAI_OWNED_ENVIRONMENT_ONLY_DECIMAL_BYTES",
+    "targetMinimumBytes": 10000000000,
+    "targetMaximumBytes": 15000000000,
+    "maximumBytes": 20000000000,
+    "noMinimumOccupancyRequired": true,
+    "smallerWhenFunctionallyCompletePreferred": true,
+    "officialClaudeExcluded": true,
+    "officialClaudeReportedSeparately": true,
+    "hardQuotaEnforced": false
+  },
+  "groups": [
+    {
+      "id": "CORE_PROTECTED",
+      "disposition": "PRESERVE_REVIEW_BEFORE_CHANGE",
+      "relativePaths": [
+        "environment-owner.json",
+        "environment-receipt.json",
+        "environment-settings.sealed",
+        "workbench-address.sealed",
+        "real-coherence-last.json",
+        "environment-events.jsonl*",
+        "diagnostics",
+        "mcp",
+        "runtime-*",
+        ".hongai-environment-protection.json",
+        "HONGAI-清理前必读.md",
+        "AGENTS.md"
+      ],
+      "instruction": "保留绑定、加密密钥关联指针、设置、历史及当前运行程序。不得按文件年龄或缓存猜测删除，不得清理操作系统安全存储中的关联密钥。"
+    },
+    {
+      "id": "RECREATABLE_PRODUCT_CACHE",
+      "disposition": "REVIEW_PRODUCT_PROVENANCE_AND_RUNNING_STATE_FIRST",
+      "relativePaths": [
+        "cache"
+      ],
+      "instruction": "仅预留给本产品明确生成、可再生且不含配置/登录上下文的缓存；目录名本身不构成可删授权。未知文件、客户项目、下载和其他软件缓存不在此清单。当前功能不创建或删除缓存。"
+    },
+    {
+      "id": "RECOVERY_BACKUPS",
+      "disposition": "PRESERVE_UNTIL_EXPLICIT_RECOVERY_REVIEW",
+      "relativePaths": [
+        "mcp/revision-*/original-config.protected",
+        "mcp/installation*.json",
+        "mcp/restored-*.json"
+      ],
+      "instruction": "恢复备份不是缓存。旧运行版本由安装收据引用；整个目录在恢复卸载后也应保留，未经单独确认不删除。"
+    }
+  ],
+  "deletionAuthorized": false,
+  "externalCleanerInterceptionGuaranteed": false
+}
