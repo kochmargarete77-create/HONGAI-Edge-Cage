@@ -242,7 +242,13 @@ class WindowsAuditFixtures(unittest.TestCase):
             self.target.write_bytes(image)
             return result
         with mock.patch.object(audit, "scan_slice", scan):
-            self.error("MAIN_EXE_CHANGED_DURING_SCAN", self.inspect)
+            # Windows can retain an fd's metadata after a separate writer has
+            # closed. The final independent hash must still reject the change;
+            # only these two explicit tamper rejection stages are acceptable.
+            with self.assertRaises(electron_fuses.FuseAuditError) as caught:
+                self.inspect()
+            self.assertIn(caught.exception.code,
+                          {"MAIN_EXE_CHANGED_DURING_SCAN", "MAIN_EXE_CHANGED_AFTER_SIGNATURE"})
 
     def test_mutation_during_second_signature_is_detected(self):
         def runner(*args):
