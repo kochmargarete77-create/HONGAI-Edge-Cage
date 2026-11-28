@@ -5,8 +5,9 @@ param(
 )
 
 # Disposable GitHub-hosted CI only. Do not run this against a customer machine.
-# Success proves an isolated official Electron debug listener, not native signal
-# replacement, account acceptance, or that a renderer override has been applied.
+# Explicit experiment mode: a fresh disposable CI user's normal default profile.
+# Success proves an owned official Electron loopback debug listener, not profile
+# isolation, native signal replacement, account acceptance or renderer override.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -22,6 +23,8 @@ $controlStarted = $false
 $ready = $false
 $failureCode = $null
 $existingProcessSummary = $null
+$startupExperiment = $null
+$profileMode = 'FRESH_GITHUB_CI_USER_DEFAULT'
 $probeStage = 'CI_GUARD'
 $stageFallbacks = @{
     CI_GUARD='WINDOWS_CI_GUARD_FAILED'; SESSION_VALIDATION='WINDOWS_CI_SESSION_VALIDATION_FAILED'
@@ -30,6 +33,7 @@ $stageFallbacks = @{
     PACKAGE_MANIFEST='WINDOWS_CI_PACKAGE_MANIFEST_FAILED'; PACKAGE_SIGNATURE='WINDOWS_CI_PACKAGE_SIGNATURE_FAILED'
     NATIVE_BRIDGE_COMPILE='WINDOWS_CI_NATIVE_BRIDGE_COMPILE_FAILED'; EXISTING_PROCESS_CHECK='WINDOWS_CI_EXISTING_PROCESS_CHECK_FAILED'
     CONTROL_SETUP='WINDOWS_CI_CONTROL_SETUP_FAILED'; PROFILE_CREATE='WINDOWS_CI_PROFILE_CREATE_FAILED'
+    PORT_PREFLIGHT='WINDOWS_CI_PORT_PREFLIGHT_FAILED'
     APPMODEL_ACTIVATION='WINDOWS_CI_APPMODEL_ACTIVATION_FAILED'; ACTIVATED_PROCESS_VERIFY='WINDOWS_CI_ACTIVATED_PROCESS_VERIFY_FAILED'
     DEBUG_PORT_WAIT='WINDOWS_CI_DEBUG_PORT_WAIT_FAILED'; DEBUG_PORT_READ='WINDOWS_CI_DEBUG_PORT_READ_FAILED'
     DEBUG_LISTENER_VERIFY='WINDOWS_CI_DEBUG_LISTENER_VERIFY_FAILED'; ISOLATED_ARGUMENT_VERIFY='WINDOWS_CI_ISOLATED_ARGUMENT_VERIFY_FAILED'
@@ -46,6 +50,7 @@ $knownFailureCodes = @(
     'OFFICIAL_IMAGE_OUTSIDE_PACKAGE','OFFICIAL_SIGNATURE_REQUIRED','OFFICIAL_PUBLISHER_REQUIRED','EXISTING_OFFICIAL_PROCESS_NO_PROBE',
     'ACTIVATION_RETURNED_EXISTING_PROCESS','ACTIVATION_RETURNED_EXISTING_SERVICE','DEFAULT_PROFILE_CREATED_FLAGS_NOT_HONORED','DEBUG_PORT_FILE_INVALID','DEBUG_LISTENER_NOT_LOOPBACK',
     'DEBUG_LISTENER_IS_EXISTING_SERVICE',
+    'RANDOM_HIGH_PORT_UNAVAILABLE','DEBUG_PORT_ALREADY_LISTENING_BEFORE_ACTIVATION','DEBUG_LISTENER_PORT_MISMATCH',
     'DEBUG_LISTENER_NOT_OWNED_BY_THIS_RUN','DEBUG_LISTENER_PID_REUSED','DEBUG_LISTENER_MULTIPLE_OWNERS','OFFICIAL_PROCESS_DID_NOT_RETAIN_ISOLATED_FLAGS',
     'OFFICIAL_DEBUG_FLAGS_OR_PROFILE_NOT_AVAILABLE','APPMODEL_COM_INITIALIZATION_FAILED','APPMODEL_MANAGER_UNAVAILABLE','APPMODEL_ACTIVATION_FAILED',
     'PROCESS_NOT_RUNNING','PROCESS_IMAGE_UNAVAILABLE','PROCESS_PACKAGE_UNAVAILABLE','PROCESS_TIME_UNAVAILABLE','PROCESS_HANDLE_UNAVAILABLE','COMMAND_LINE_UNAVAILABLE'
@@ -137,20 +142,32 @@ function Update-OwnedProcesses {
     }
 }
 
-function Test-IsolatedArguments([uint32]$Id, [string]$SelectedProfile) {
-    $p = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $Id)
-    if ($null -eq $p -or [string]::IsNullOrEmpty([string]$p.CommandLine)) { return $false }
-    $argsRead = [HongaiRendererCi.Native]::Arguments([string]$p.CommandLine)
-    $hasProfile = $false
-    $hasPort = $false
-    foreach ($arg in $argsRead) {
-        if ($arg.StartsWith('--user-data-dir=', [StringComparison]::Ordinal)) {
-            $candidate = $arg.Substring('--user-data-dir='.Length)
-            if ([IO.Path]::IsPathRooted($candidate) -and [string]::Equals([IO.Path]::GetFullPath($candidate), $SelectedProfile, [StringComparison]::OrdinalIgnoreCase)) { $hasProfile = $true }
-        }
-        if ($arg -ceq '--remote-debugging-port=0') { $hasPort = $true }
+function Get-FreshProbePort {
+    for ($attempt=0; $attempt -lt 8; $attempt++) {
+        Assert-NotStopped
+        $reservation=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+        try { $reservation.Start();$candidatePort=[int]$reservation.LocalEndpoint.Port }
+        finally { $reservation.Stop() }
+        if ($candidatePort -lt 49152 -or $candidatePort -gt 65535) { continue }
+        if (@(Get-NetTCPConnection -LocalPort $candidatePort -State Listen -ErrorAction SilentlyContinue).Count -eq 0) { return $candidatePort }
     }
-    return ($hasProfile -and $hasPort)
+    Reject 'RANDOM_HIGH_PORT_UNAVAILABLE'
+}
+
+function Get-VerifiedProbeListenerOwner([object[]]$Listeners,[int]$ExpectedPort) {
+    $listenerPid=[uint32]0
+    foreach ($listener in $Listeners) {
+        if ([int]$listener.LocalPort -ne $ExpectedPort) { Reject 'DEBUG_LISTENER_PORT_MISMATCH' }
+        if ($listener.LocalAddress -cnotin @('127.0.0.1','::1')) { Reject 'DEBUG_LISTENER_NOT_LOOPBACK' }
+        $owner=[uint32]$listener.OwningProcess
+        if (-not $owned.ContainsKey($owner)) { Reject 'DEBUG_LISTENER_NOT_OWNED_BY_THIS_RUN' }
+        $fact=Get-VerifiedFact $owner
+        if (Test-ExcludedExistingService $fact) { Reject 'DEBUG_LISTENER_IS_EXISTING_SERVICE' }
+        if ($fact.Created -ne $owned[$owner].Created) { Reject 'DEBUG_LISTENER_PID_REUSED' }
+        if ($listenerPid -ne 0 -and $listenerPid -ne $owner) { Reject 'DEBUG_LISTENER_MULTIPLE_OWNERS' }
+        $listenerPid=$owner
+    }
+    return $listenerPid
 }
 
 function Get-ManifestServiceDeclarations([xml]$SelectedManifest, [string]$InstallRoot) {
@@ -252,6 +269,20 @@ function Save-ExistingProcessSummary([hashtable]$Summary) {
     } catch { $Summary.evidenceSaved=$false }
 }
 
+function Save-StartupExperiment([hashtable]$Report) {
+    # Fixed, non-sensitive facts for this explicit experiment. No profile
+    # contents, account values, paths, request text or command lines are saved.
+    if ([string]::IsNullOrEmpty($env:HONGAI_RENDERER_EVIDENCE)) { return }
+    try {
+        $evidenceRoot=[IO.Path]::GetFullPath($env:HONGAI_RENDERER_EVIDENCE)
+        if (-not [string]::Equals($evidenceRoot,[IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'dist')),[StringComparison]::OrdinalIgnoreCase)) { return }
+        Assert-PlainDirectory $evidenceRoot
+        $bytes=(New-Object Text.UTF8Encoding($false)).GetBytes(($Report|ConvertTo-Json -Depth 6)+[Environment]::NewLine)
+        $stream=[IO.File]::Open((Join-Path $evidenceRoot 'windows-renderer-startup-plan.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.Write($bytes,0,$bytes.Length);$stream.Flush() } finally { $stream.Dispose() }
+    } catch { }
+}
+
 try {
     # A customer must never reach Add-Type/activation by invoking this helper.
     if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or [string]::IsNullOrEmpty($env:RUNNER_TEMP)) { Reject 'CI_ONLY_GITHUB_HOSTED_WINDOWS_REQUIRED' }
@@ -274,8 +305,6 @@ try {
         $walk = $next
     }
     if (-not (Test-Path -LiteralPath $session)) { [IO.Directory]::CreateDirectory($session) | Out-Null }
-    $probeProfile = Join-Path $session 'official-renderer-profile'
-    if (Test-Path -LiteralPath $probeProfile) { Reject 'CI_PROFILE_MUST_NOT_EXIST' }
 
     Set-ProbeStage 'PROFILE_PRECHECK'
     $family = 'Claude_pzs8sxrjxfjjc'
@@ -341,8 +370,6 @@ namespace HongaiRendererCi {
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)] static extern int GetPackageFullName(IntPtr h, ref uint length, StringBuilder name);
     [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr h, out long created, out long exited, out long kernel, out long user);
     [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr h, uint code);
-    [DllImport("shell32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)] static extern IntPtr CommandLineToArgvW(string command, out int count);
-    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
     public static uint Activate(string id, string arguments) {
       int init=CoInitializeEx(IntPtr.Zero, 0);
       if (init<0 && init!=unchecked((int)0x80010106)) throw new InvalidOperationException("APPMODEL_COM_INITIALIZATION_FAILED");
@@ -382,11 +409,6 @@ namespace HongaiRendererCi {
       try { Fact f=ReadHandle(h,pid); if(f.Created!=created || f.Package!=package || !f.Image.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)) return false; return TerminateProcess(h,0); }
       catch {return false;} finally{CloseHandle(h);}
     }
-    public static string[] Arguments(string command) {
-      int count; IntPtr block=CommandLineToArgvW(command,out count);
-      if(block==IntPtr.Zero || count<1 || count>256) throw new InvalidOperationException("COMMAND_LINE_UNAVAILABLE");
-      try {string[] args=new string[count];for(int i=0;i<count;i++)args[i]=Marshal.PtrToStringUni(Marshal.ReadIntPtr(block,i*IntPtr.Size));return args;}finally{LocalFree(block);}
-    }
   }
 }
 '@ | Out-Null
@@ -411,10 +433,15 @@ namespace HongaiRendererCi {
     [HongaiRendererCi.Native]::BeginControl()
     $controlStarted = $true
     Assert-NotStopped
-    Set-ProbeStage 'PROFILE_CREATE'
-    [IO.Directory]::CreateDirectory($probeProfile) | Out-Null
-    Assert-PlainDirectory $probeProfile
-    $arguments = '--user-data-dir="' + $probeProfile + '" --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 --no-first-run'
+    Set-ProbeStage 'PORT_PREFLIGHT'
+    $port=Get-FreshProbePort
+    foreach ($candidate in $defaults) { if (Test-Path -LiteralPath $candidate) { Reject 'DEFAULT_PROFILE_PRESENT_NO_PROBE' } }
+    if (@(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue).Count -ne 0) { Reject 'DEBUG_PORT_ALREADY_LISTENING_BEFORE_ACTIVATION' }
+    $startupExperiment=@{schema='hongai.windows-fresh-ci-renderer-experiment.v1';profileMode=$profileMode;profileIsolationVerified=$false;freshCiProfileVerified=$true;disposableCiOnly=$true;beforeProfileEmptyVerified=$true;knownDefaultProfileCandidatesCount=$defaults.Count;portUnusedBeforeActivation=$true;debugPort=$port;allowedExistingServicesCount=$allowedExistingServicesCount;existingServicesTouched=$false}
+    Save-StartupExperiment $startupExperiment
+    # Only Electron's documented debug-port switch is supplied. No alternate
+    # profile, address switch, private port file or argv heuristic is required.
+    $arguments = '--remote-debugging-port=' + $port
     Set-ProbeStage 'APPMODEL_ACTIVATION'
     $rootPid = [HongaiRendererCi.Native]::Activate(($family + '!' + [string]$app.Id), $arguments)
     Set-ProbeStage 'ACTIVATED_PROCESS_VERIFY'
@@ -422,39 +449,18 @@ namespace HongaiRendererCi {
     if (Test-ExcludedExistingService $rootFact) { Reject 'ACTIVATION_RETURNED_EXISTING_SERVICE' }
     if ($rootFact.Created -lt $started.ToFileTimeUtc()) { Reject 'ACTIVATION_RETURNED_EXISTING_PROCESS' }
     $owned[$rootPid] = $rootFact
-    $portFile = Join-Path $probeProfile 'DevToolsActivePort'
     $startupDeadline = [Math]::Min(45, $TimeoutSeconds - 2)
     while ($clock.Elapsed.TotalSeconds -lt $startupDeadline) {
         Set-ProbeStage 'DEBUG_PORT_WAIT'
         Assert-NotStopped
         Update-OwnedProcesses
-        foreach ($candidate in $defaults) { if (Test-Path -LiteralPath $candidate) { Reject 'DEFAULT_PROFILE_CREATED_FLAGS_NOT_HONORED' } }
-        if (Test-Path -LiteralPath $portFile) {
-            Set-ProbeStage 'DEBUG_PORT_READ'
-            $item = Get-Item -LiteralPath $portFile -Force
-            if ($item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or $item.Length -gt 4096) { Reject 'DEBUG_PORT_FILE_INVALID' }
-            $lines = @([IO.File]::ReadAllLines($portFile))
-            $port = 0
-            if ($lines.Count -lt 2 -or -not [int]::TryParse($lines[0], [ref]$port) -or $port -lt 1 -or $port -gt 65535 -or $lines[1] -cnotmatch '^/devtools/browser/[A-Za-z0-9-]+$') { Reject 'DEBUG_PORT_FILE_INVALID' }
-            Set-ProbeStage 'DEBUG_LISTENER_VERIFY'
-            $listeners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
-            if ($listeners.Count -eq 0) { Start-Sleep -Milliseconds 200; continue }
-            $listenerPid = [uint32]0
-            foreach ($listener in $listeners) {
-                if ($listener.LocalAddress -cnotin @('127.0.0.1', '::1')) { Reject 'DEBUG_LISTENER_NOT_LOOPBACK' }
-                $owner = [uint32]$listener.OwningProcess
-                if (-not $owned.ContainsKey($owner)) { Reject 'DEBUG_LISTENER_NOT_OWNED_BY_THIS_RUN' }
-                $fact = Get-VerifiedFact $owner
-                if (Test-ExcludedExistingService $fact) { Reject 'DEBUG_LISTENER_IS_EXISTING_SERVICE' }
-                if ($fact.Created -ne $owned[$owner].Created) { Reject 'DEBUG_LISTENER_PID_REUSED' }
-                if ($listenerPid -ne 0 -and $listenerPid -ne $owner) { Reject 'DEBUG_LISTENER_MULTIPLE_OWNERS' }
-                $listenerPid = $owner
-            }
-            Set-ProbeStage 'ISOLATED_ARGUMENT_VERIFY'
-            if (-not (Test-IsolatedArguments $rootPid $probeProfile)) { Reject 'OFFICIAL_PROCESS_DID_NOT_RETAIN_ISOLATED_FLAGS' }
+        Set-ProbeStage 'DEBUG_LISTENER_VERIFY'
+        $listeners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+        $listenerPid=Get-VerifiedProbeListenerOwner $listeners $port
+        if ($listenerPid -ne 0) {
             $ready = $true
             Set-ProbeStage 'READY'
-            Write-Probe @{ type='ready'; port=$port; pid=$listenerPid; signatureVerified=$true; profileIsolationVerified=$true; loopbackListenerVerified=$true; allowedExistingServicesCount=$allowedExistingServicesCount }
+            Write-Probe @{ type='ready'; port=$port; pid=$listenerPid; signatureVerified=$true; profileIsolationVerified=$false;freshCiProfileVerified=$true;profileMode=$profileMode;disposableCiOnly=$true;loopbackListenerVerified=$true;allowedExistingServicesCount=$allowedExistingServicesCount }
             break
         }
         Start-Sleep -Milliseconds 200
@@ -471,6 +477,7 @@ namespace HongaiRendererCi {
     $failureCode = Get-ProbeFailureCode $_
     $errorEvent=@{type='error';stage=$probeStage;code=$failureCode}
     if ($null -ne $existingProcessSummary) { $errorEvent.existingProcessSummary=$existingProcessSummary }
+    if ($null -ne $startupExperiment) { $errorEvent.startupExperiment=$startupExperiment }
     Write-Probe $errorEvent
 } finally {
     Set-ProbeStage 'CLEANUP'

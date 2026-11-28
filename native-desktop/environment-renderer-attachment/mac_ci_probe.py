@@ -12,8 +12,10 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import secrets
 import selectors
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -118,13 +120,46 @@ def prepare_session(raw, runner_temp):
         parent.relative_to(approved)
         target = parent / path.name
         target.mkdir(mode=0o700)
-        for name in ("profile", "home", "temp"):
+        for name in ("temp",):
             (target / name).mkdir(mode=0o700)
         return target
     except ProbeError:
         raise
     except Exception:
         fail("CI_SESSION_DIRECTORY_NOT_APPROVED")
+
+
+def require_unused_debug_port(port):
+    if type(port) is not int or not 49152 <= port <= 65535:
+        fail("RANDOM_HIGH_DEBUG_PORT_REQUIRED")
+    code, listeners = bounded_command(("/usr/sbin/lsof", "-nP", "-iTCP:" + str(port),
+                                       "-sTCP:LISTEN", "-Fpn"), 32768)
+    # lsof's documented no-selection result is 1. An unexpected error or
+    # malformed successful observation is not evidence of an unused port.
+    if code == 1 and not listeners.strip():
+        return
+    if code == 0 and listeners.strip():
+        fail("DEBUG_PORT_ALREADY_LISTENING")
+    fail("DEBUG_PORT_PRECHECK_UNAVAILABLE")
+
+
+def select_unused_debug_port():
+    for _ in range(16):
+        check_startup_cancellation()
+        port = 49152 + secrets.randbelow(16384)
+        try:
+            # Local bind only; never connect or make a public request. The
+            # reservation is released before normal LaunchServices activation.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+                reservation.bind(("127.0.0.1", port))
+                require_unused_debug_port(port)
+            return port
+        except OSError:
+            continue
+        except ProbeError as error:
+            if error.code != "DEBUG_PORT_ALREADY_LISTENING":
+                raise
+    fail("UNUSED_RANDOM_HIGH_DEBUG_PORT_NOT_FOUND")
 
 
 def read_endpoint(profile):
@@ -228,12 +263,24 @@ def has_claude_process(rows):
 
 
 def update_owned(rows, group, bundle, owned):
-    for pid, row in rows.items():
-        if row["group"] == group or row["command"].startswith(str(bundle) + "/"):
-            old = owned.get(pid)
-            if old is not None and old != row["start"]:
-                fail("TEST_PROCESS_IDENTITY_CHANGED")
-            owned[pid] = row["start"]
+    # group is the real NSRunningApplication PID retained by the caller. A
+    # matching bundle path alone does not authorize a separate app instance.
+    for pid, stamp in tuple(owned.items()):
+        if pid in rows and rows[pid]["start"] != stamp:
+            fail("TEST_PROCESS_IDENTITY_CHANGED")
+    root = rows.get(group)
+    if root is not None and (group in owned or root["command"].startswith(str(bundle) + "/")):
+        owned[group] = root["start"]
+    changed = True
+    while changed:
+        changed = False
+        for pid, row in rows.items():
+            if pid in owned or not row["command"].startswith(str(bundle) + "/"):
+                continue
+            parent = row.get("parent")
+            if parent in rows and owned.get(parent) == rows[parent]["start"]:
+                owned[pid] = row["start"]
+                changed = True
 
 
 def verify_listener(data, port, rows, owned):
@@ -249,7 +296,9 @@ def verify_listener(data, port, rows, owned):
             if pid not in rows or owned.get(pid) != rows[pid]["start"]:
                 fail("DEBUG_LISTENER_NOT_OWNED_BY_TEST")
             listeners.append(pid)
-    return bool(listeners)
+    if len(listeners) > 1:
+        fail("MULTIPLE_DEBUG_LISTENERS_REFUSE_TEST")
+    return len(listeners) == 1
 
 
 def profile_budget(session):
@@ -303,7 +352,10 @@ def cleanup_owned(process, bundle, owned):
                     process.wait(timeout=1)
                 except Exception:
                     pass
-                return True
+                # A same-bundle process that was never tied to our verified
+                # ancestry is not ours to kill, and is not verified cleanup.
+                return not any(row["command"].startswith(str(bundle) + "/")
+                               for row in rows.values())
             time.sleep(0.1)
     return False
 
@@ -412,9 +464,10 @@ class WorkspaceApplication:
                 "exitStatusSource": "NSWORKSPACE_PID_LIVENESS_NO_EXIT_STATUS"}
 
 
-def launch_workspace_application(binary, app, executable, session, home):
+def launch_workspace_application(binary, app, executable, session, home, port):
+    require_unused_debug_port(port)
     requested = int(time.time() * 1000)
-    code, output = bounded_command((str(binary), str(app), str(executable), str(session / "profile"),
+    code, output = bounded_command((str(binary), str(app), str(executable), str(port),
                                     str(home), str(session / "temp")), 4096, timeout=20,
                                    owned_executable=binary,
                                    environment={"HOME": str(home), "TMPDIR": str(session / "temp") + "/",
@@ -572,11 +625,18 @@ def run_probe(raw_app, raw_session):
     try:
         broker = compile_workspace_broker(session, home)
         check_startup_cancellation()
+        port = select_unused_debug_port()
+        # Check again after compilation/port selection, immediately before
+        # activating the official application. Never reuse a live profile.
+        if not default_profile_absent(candidates):
+            fail("EXISTING_DEFAULT_CLAUDE_PROFILE_REFUSES_TEST")
+        if has_claude_process(snapshot_processes()):
+            fail("EXISTING_CLAUDE_PROCESS_REFUSES_TEST")
         phase = "REQUESTING_PUBLIC_NS_WORKSPACE_LAUNCH"
-        process = launch_workspace_application(broker, app, executable, session, home)
+        process = launch_workspace_application(broker, app, executable, session, home, port)
         owned[process.pid] = process.stamp
-        phase = "WAITING_FOR_TEMP_PROFILE_ENDPOINT"
-        deadline, port = time.monotonic() + MAX_RUNTIME, None
+        phase = "WAITING_FOR_PUBLIC_DEBUG_PORT"
+        deadline = time.monotonic() + MAX_RUNTIME
         while time.monotonic() < deadline:
             stop_source = poll_control()
             if stop_source is not None:
@@ -586,26 +646,24 @@ def run_probe(raw_app, raw_session):
             if returncode is not None:
                 natural_exit = process.exit_metadata()
                 fail("OFFICIAL_TEST_PROCESS_EXITED")
-            if not default_profile_absent(candidates):
-                fail("DEFAULT_CLAUDE_PROFILE_CREATED_DURING_TEST")
             rows = snapshot_processes()
             update_owned(rows, process.pid, app, owned)
             profile_budget(session)
-            port = read_endpoint(session / "profile")
-            if port is not None:
-                code, listeners = bounded_command(("/usr/sbin/lsof", "-nP", "-iTCP:" + str(port), "-sTCP:LISTEN", "-Fpn"), 32768)
-                if code == 0:
-                    rows = snapshot_processes()
-                    update_owned(rows, process.pid, app, owned)
-                    if verify_listener(listeners, port, rows, owned):
-                        break
+            code, listeners = bounded_command(("/usr/sbin/lsof", "-nP", "-iTCP:" + str(port), "-sTCP:LISTEN", "-Fpn"), 32768)
+            if code == 0:
+                rows = snapshot_processes()
+                update_owned(rows, process.pid, app, owned)
+                if verify_listener(listeners, port, rows, owned):
+                    break
+            elif code != 1 or listeners.strip():
+                fail("DEBUG_LISTENER_OBSERVATION_UNAVAILABLE")
             time.sleep(0.2)
         else:
-            fail("PUBLIC_DEBUG_FLAG_OR_TEMP_PROFILE_NOT_ESTABLISHED")
-        if not default_profile_absent(candidates):
-            fail("DEFAULT_CLAUDE_PROFILE_CREATED_DURING_TEST")
+            fail("PUBLIC_REMOTE_DEBUGGING_PORT_NOT_ESTABLISHED")
         emit({"type": "ready", "port": port, "pid": process.pid,
-              "signatureVerified": True, "profileIsolationVerified": True,
+              "signatureVerified": True, "profileIsolationVerified": False,
+              "freshCiProfileVerified": True, "profileMode": "FRESH_GITHUB_CI_USER_DEFAULT",
+              "disposableCiOnly": True,
               "loopbackListenerVerified": True})
         phase = "CDP_CONTROL_WINDOW"
         with selectors.DefaultSelector() as selector:
@@ -615,8 +673,6 @@ def run_probe(raw_app, raw_session):
                 if returncode is not None:
                     natural_exit = process.exit_metadata()
                     fail("OFFICIAL_TEST_PROCESS_EXITED")
-                if not default_profile_absent(candidates):
-                    fail("DEFAULT_CLAUDE_PROFILE_CREATED_DURING_TEST")
                 update_owned(snapshot_processes(), process.pid, app, owned)
                 profile_budget(session)
                 if selector.select(0.2):

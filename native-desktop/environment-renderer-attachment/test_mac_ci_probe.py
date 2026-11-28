@@ -38,7 +38,7 @@ class MacProbeTests(unittest.TestCase):
 
     def test_new_session_must_be_inside_approved_runner_temp(self):
         session = subject.prepare_session(str(self.root / "new"), str(self.root))
-        self.assertEqual({path.name for path in session.iterdir()}, {"profile", "home", "temp"})
+        self.assertEqual({path.name for path in session.iterdir()}, {"temp"})
         self.error("NEW_ABSOLUTE_CI_SESSION_REQUIRED", lambda: subject.prepare_session(str(session), str(self.root)))
         self.error("CI_SESSION_DIRECTORY_NOT_APPROVED", lambda: subject.prepare_session(str(self.root.parent / "must-not-create"), str(self.root)))
 
@@ -89,11 +89,22 @@ class MacProbeTests(unittest.TestCase):
         self.error("PROCESS_OBSERVATION_LIMIT", lambda: subject.parse_processes(b"x" * (subject.MAX_PROCESS_OUTPUT + 1)))
 
     def test_tracking_excludes_unrelated_remote_support(self):
-        rows = {123: {"group": 123, "start": "s1", "command": "/approved/Claude.app/Contents/MacOS/Claude"},
-                124: {"group": 123, "start": "s2", "command": "/approved/Claude.app/helper"},
-                999: {"group": 999, "start": "s3", "command": "/Applications/ToDesk.app/helper"}}
+        bundle = self.root / "Claude.app"
+        rows = {123: {"parent": 1, "group": 123, "start": "s1", "command": str(bundle) + "/Contents/MacOS/Claude"},
+                124: {"parent": 123, "group": 123, "start": "s2", "command": str(bundle) + "/helper"},
+                999: {"parent": 1, "group": 999, "start": "s3", "command": "/Applications/ToDesk.app/helper"}}
         owned = {}
-        subject.update_owned(rows, 123, Path("/approved/Claude.app"), owned)
+        subject.update_owned(rows, 123, bundle, owned)
+        self.assertEqual(owned, {123: "s1", 124: "s2"})
+
+    def test_same_bundle_or_process_group_without_owned_ancestry_is_not_authority(self):
+        bundle = self.root / "Claude.app"
+        rows = {123: {"parent": 1, "group": 1, "start": "s1", "command": str(bundle) + "/Contents/MacOS/Claude"},
+                124: {"parent": 123, "group": 1, "start": "s2", "command": str(bundle) + "/helper"},
+                998: {"parent": 1, "group": 123, "start": "foreign-group", "command": "/Applications/ToDesk.app/helper"},
+                999: {"parent": 1, "group": 1, "start": "foreign-instance", "command": str(bundle) + "/helper"}}
+        owned = {123: "s1"}
+        subject.update_owned(rows, 123, bundle, owned)
         self.assertEqual(owned, {123: "s1", 124: "s2"})
 
     def test_reused_pid_does_not_authorize_cleanup(self):
@@ -131,6 +142,14 @@ class MacProbeTests(unittest.TestCase):
         with mock.patch.object(subject.signal, "SIGKILL", 9, create=True), mock.patch.object(subject, "snapshot_processes", side_effect=[rows, {}]), mock.patch.object(subject.os, "kill") as kill:
             self.assertTrue(subject.cleanup_owned(process, Path("/approved/Claude.app"), {123: "s"}))
         self.assertEqual([call.args[0] for call in kill.call_args_list], [123])
+
+    def test_unattributed_same_bundle_process_prevents_verified_cleanup_without_killing_it(self):
+        process = mock.Mock(pid=123)
+        bundle = self.root / "Claude.app"
+        rows = {999: {"parent": 1, "group": 1, "start": "unattributed", "command": str(bundle) + "/helper"}}
+        with mock.patch.object(subject.signal, "SIGKILL", 9, create=True), mock.patch.object(subject, "snapshot_processes", return_value=rows), mock.patch.object(subject.os, "kill") as kill:
+            self.assertFalse(subject.cleanup_owned(process, bundle, {123: "gone"}))
+        kill.assert_not_called()
 
     def test_local_machine_is_blocked_without_spawning_any_client(self):
         stream = io.StringIO()
@@ -228,16 +247,19 @@ class MacProbeTests(unittest.TestCase):
         record = {"type": "launched", "pid": 321, "executableMatches": True,
                   "bundleMatches": True, "launchEpochMillis": 1000000}
         rows = {321: {"start": "stamp", "command": str(executable)}}
-        with mock.patch.object(subject.time, "time", return_value=1000), mock.patch.object(subject, "bounded_command", return_value=(0, json.dumps(record).encode())), mock.patch.object(subject, "snapshot_processes", return_value=rows):
-            result = subject.launch_workspace_application(self.root / "broker", app, executable, self.root, self.root)
+        with mock.patch.object(subject.time, "time", return_value=1000), mock.patch.object(subject, "require_unused_debug_port") as unused, mock.patch.object(subject, "bounded_command", return_value=(0, json.dumps(record).encode())) as invoke, mock.patch.object(subject, "snapshot_processes", return_value=rows):
+            result = subject.launch_workspace_application(self.root / "broker", app, executable, self.root, self.root, 54321)
         self.assertEqual(result.pid, 321)
         self.assertEqual(result.stamp, "stamp")
+        unused.assert_called_once_with(54321)
+        self.assertEqual(invoke.call_args.args[0][3], "54321")
+        self.assertNotIn(str(self.root / "profile"), invoke.call_args.args[0])
 
     def test_workspace_callback_success_without_actual_pid_is_rejected(self):
         record = {"type": "launched", "pid": 321, "executableMatches": True,
                   "bundleMatches": True, "launchEpochMillis": 1000000}
-        with mock.patch.object(subject.time, "time", return_value=1000), mock.patch.object(subject, "bounded_command", return_value=(0, json.dumps(record).encode())), mock.patch.object(subject, "snapshot_processes", return_value={}):
-            self.error("WORKSPACE_APPLICATION_PID_NOT_VERIFIED", lambda: subject.launch_workspace_application(self.root / "broker", self.root / "Claude.app", self.root / "Claude.app/Contents/MacOS/Claude", self.root, self.root))
+        with mock.patch.object(subject.time, "time", return_value=1000), mock.patch.object(subject, "require_unused_debug_port"), mock.patch.object(subject, "bounded_command", return_value=(0, json.dumps(record).encode())), mock.patch.object(subject, "snapshot_processes", return_value={}):
+            self.error("WORKSPACE_APPLICATION_PID_NOT_VERIFIED", lambda: subject.launch_workspace_application(self.root / "broker", self.root / "Claude.app", self.root / "Claude.app/Contents/MacOS/Claude", self.root, self.root, 54321))
 
     def test_workspace_process_termination_does_not_invent_exit_status(self):
         process = subject.WorkspaceApplication(321, "stamp")
@@ -283,6 +305,77 @@ class MacProbeTests(unittest.TestCase):
         with mock.patch.object(subject.selectors, "DefaultSelector", return_value=selector), mock.patch.object(subject.os, "read") as read:
             self.assertIsNone(subject.poll_control())
             read.assert_not_called()
+
+    def test_debug_port_requires_fresh_high_port_and_no_prior_listener(self):
+        with mock.patch.object(subject, "bounded_command", return_value=(1, b"")):
+            subject.require_unused_debug_port(54321)
+            for port in (0, 80, 49151, 65536, True, "54321"):
+                self.error("RANDOM_HIGH_DEBUG_PORT_REQUIRED", lambda port=port: subject.require_unused_debug_port(port))
+        with mock.patch.object(subject, "bounded_command", return_value=(0, b"p999\nn127.0.0.1:54321\n")):
+            self.error("DEBUG_PORT_ALREADY_LISTENING", lambda: subject.require_unused_debug_port(54321))
+        for result in ((2, b""), (0, b""), (1, b"p999")):
+            with mock.patch.object(subject, "bounded_command", return_value=result):
+                self.error("DEBUG_PORT_PRECHECK_UNAVAILABLE", lambda: subject.require_unused_debug_port(54321))
+
+    def test_random_port_selection_binds_only_loopback_without_connecting(self):
+        reservation = mock.MagicMock()
+        reservation.__enter__.return_value = reservation
+        with mock.patch.object(subject, "poll_control", return_value=None), mock.patch.object(subject.secrets, "randbelow", return_value=100), mock.patch.object(subject.socket, "socket", return_value=reservation), mock.patch.object(subject, "require_unused_debug_port") as unused:
+            port = subject.select_unused_debug_port()
+        self.assertEqual(port, 49252)
+        reservation.bind.assert_called_once_with(("127.0.0.1", 49252))
+        reservation.connect.assert_not_called()
+        unused.assert_called_once_with(49252)
+
+    def test_busy_random_ports_cannot_fall_back_to_fixed_or_live_listener(self):
+        reservation = mock.MagicMock()
+        reservation.__enter__.return_value = reservation
+        reservation.bind.side_effect = OSError("synthetic fixture")
+        with mock.patch.object(subject, "poll_control", return_value=None), mock.patch.object(subject.socket, "socket", return_value=reservation):
+            self.error("UNUSED_RANDOM_HIGH_DEBUG_PORT_NOT_FOUND", subject.select_unused_debug_port)
+        self.assertEqual(reservation.bind.call_count, 16)
+
+    def test_multiple_owned_loopback_listeners_are_not_unique(self):
+        self.error("MULTIPLE_DEBUG_LISTENERS_REFUSE_TEST", lambda: subject.verify_listener(
+            b"p123\nn127.0.0.1:54321\nn127.0.0.1:54321\n", 54321, {123: {"start": "s"}}, {123: "s"}))
+
+    def test_workspace_source_requests_only_documented_fixed_port_flag(self):
+        source = Path(subject.__file__).with_name("mac_launch_workspace.m").read_text(encoding="utf-8")
+        self.assertIn('@"--remote-debugging-port="', source)
+        self.assertNotIn("--user-data-dir", source)
+        self.assertNotIn("--remote-debugging-address", source)
+        self.assertNotIn("--remote-debugging-port=0", source)
+
+    def test_fresh_default_profile_creation_is_allowed_without_profile_content_reads(self):
+        app = self.root / "Claude.app"
+        executable = app / "Contents/MacOS/Claude"
+        application = mock.Mock(pid=321, stamp="s")
+        application.poll.return_value = None
+        rows = {321: {"start": "s", "group": 321, "parent": 1, "command": str(executable)}}
+        selector = mock.MagicMock()
+        selector.__enter__.return_value = selector
+        selector.select.return_value = [True]
+        checks = []
+        def absent(candidates):
+            checks.append(True)
+            return True
+        def launch(*args):
+            candidates = subject.default_profile_candidates(self.root)
+            candidates[0].mkdir(parents=True)
+            (candidates[0] / "fixture-do-not-read").write_text("SYNTHETIC_NOT_ACCOUNT_DATA", encoding="utf-8")
+            return application
+        stream = io.StringIO()
+        with mock.patch.object(subject, "require_disposable_ci"), mock.patch.object(subject, "poll_control", return_value=None), mock.patch.object(subject.Path, "home", return_value=self.root), mock.patch.object(subject, "default_profile_absent", side_effect=absent), mock.patch.object(subject, "snapshot_processes", side_effect=[{}, {}, rows, rows, rows]), mock.patch.object(subject, "signed_executable", return_value=(app, executable)), mock.patch.object(subject, "compile_workspace_broker", return_value=self.root / "broker"), mock.patch.object(subject, "select_unused_debug_port", return_value=54321), mock.patch.object(subject, "launch_workspace_application", side_effect=launch), mock.patch.object(subject, "bounded_command", return_value=(0, b"p321\nn127.0.0.1:54321\n")), mock.patch.object(subject, "read_endpoint", side_effect=AssertionError("default profile contents must not be read")), mock.patch.object(subject.selectors, "DefaultSelector", return_value=selector), mock.patch.object(subject.os, "read", return_value=b"stop\n"), mock.patch.object(subject, "cleanup_owned", return_value=True), mock.patch.dict(os.environ, {"RUNNER_TEMP": str(self.root)}), contextlib.redirect_stdout(stream):
+            self.assertEqual(subject.run_probe(str(app), str(self.root / "session")), 0)
+        records = [json.loads(line) for line in stream.getvalue().splitlines()]
+        ready = records[0]
+        self.assertEqual(ready["type"], "ready")
+        self.assertFalse(ready["profileIsolationVerified"])
+        self.assertTrue(ready["freshCiProfileVerified"])
+        self.assertTrue(ready["disposableCiOnly"])
+        self.assertEqual(ready["profileMode"], "FRESH_GITHUB_CI_USER_DEFAULT")
+        self.assertEqual(len(checks), 2)  # Before startup and immediately before activation only.
+        self.assertEqual(records[1]["type"], "finished")
 
 
 if __name__ == "__main__":

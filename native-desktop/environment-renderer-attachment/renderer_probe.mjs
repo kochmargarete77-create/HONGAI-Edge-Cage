@@ -84,7 +84,9 @@ export function projectReadback(result) {
 
 export async function probeRenderer(port, input, evidence={}) {
   if (process.env.GITHUB_ACTIONS !== 'true' || process.env.RUNNER_ENVIRONMENT !== 'github-hosted') throw Error('DISPOSABLE_NATIVE_CI_ONLY');
-  if (!Number.isInteger(port) || port < 1 || port > 65535 || evidence.signatureVerified !== true || evidence.loopbackListenerVerified !== true || evidence.profileIsolationVerified !== true || !Number.isInteger(evidence.pid) || evidence.pid < 1) throw Error('VERIFIED_OWNED_CI_LAUNCH_REQUIRED');
+  const privateProfile=evidence.profileIsolationVerified===true;
+  const freshCiProfile=evidence.freshCiProfileVerified===true&&evidence.profileMode==='FRESH_GITHUB_CI_USER_DEFAULT'&&evidence.disposableCiOnly===true;
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || evidence.signatureVerified !== true || evidence.loopbackListenerVerified !== true || (!privateProfile&&!freshCiProfile) || !Number.isInteger(evidence.pid) || evidence.pid < 1) throw Error('VERIFIED_OWNED_CI_LAUNCH_REQUIRED');
   const model = rendererModel(input);
   const metadata = await versionEndpoint(port);
   const address = debuggerAddress(metadata.webSocketDebuggerUrl, port);
@@ -113,7 +115,7 @@ export async function probeRenderer(port, input, evidence={}) {
     const changedFields = Object.keys(matches).filter(x => before[x] !== after[x]);
     return {schema:'hongai.official-renderer-model-probe.v1',generatedUtc:new Date().toISOString(),
       source:'SIGNED_OFFICIAL_CLIENT_RENDERER_VIA_PUBLIC_CDP',executionPlatform:process.platform,executionArchitecture:process.arch,
-      launchIdentityVerified:true,ownLoopbackListenerVerified:true,temporaryCiProfileConfirmed:true,
+      launchIdentityVerified:true,ownLoopbackListenerVerified:true,temporaryCiProfileConfirmed:privateProfile,freshUncredentialedCiUserProfileConfirmed:freshCiProfile,profileMode:freshCiProfile?'FRESH_GITHUB_CI_USER_DEFAULT':'EXPLICIT_TEMPORARY_CI_PROFILE',
       coveredReadPaths:['navigator.hardwareConcurrency','Intl.DateTimeFormat().resolvedOptions().timeZone','Intl.DateTimeFormat().resolvedOptions().locale'],
       model,before,after,operations,matches,changedFields,
       rendererModelReadbackAccepted:Object.values(matches).every(Boolean)&&operations.every(x=>x.status==='COMMAND_ACCEPTED')&&changedFields.length>0,
