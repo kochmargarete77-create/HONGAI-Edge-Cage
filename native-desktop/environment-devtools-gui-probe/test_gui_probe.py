@@ -1,0 +1,131 @@
+"""Pure synthetic protocol/preparation fixtures. Never starts any GUI/app/tool."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+import run_gui_probe as subject
+
+
+class GuiProbeFixtures(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.base = Path(__file__).resolve().parent / "tmp"
+        cls.base.mkdir(exist_ok=True)
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="synthetic-gui-", dir=self.base)
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.run_id = "a" * 32
+
+    def error(self, code, operation):
+        with self.assertRaises(subject.ProbeError) as caught:
+            operation()
+        self.assertEqual(caught.exception.code, code)
+
+    def record(self):
+        result = {key: False for key in subject.BOOLEAN_KEYS}
+        for key in ("devToolsOpened", "targetIdentified", "metadataReadbackAccepted", "cleanupVerified",
+                    "permissionsCheckedHere", "accessibilityTrusted", "postEventAccess", "consolePromptIdentified",
+                    "consoleOutputContainerIdentified", "consoleFocusVerified", "freshMarkersVerified", "sameDevToolsWindowObserved"):
+            result[key] = True
+        result.update(schema=subject.SCHEMA, source="PUBLIC_BUILTIN_DEVTOOLS_GUI",
+                      status="READ_ONLY_RENDERER_METADATA_OBSERVED", code="STAGE1_REAL_GUI_METADATA_READBACK",
+                      phase="CONFIRMING_SAME_DEVTOOLS_WINDOW_METADATA", permissionsScope="CURRENT_GUI_BROKER_ONLY",
+                      runID=self.run_id, originCategory="CLAUDE_HTTPS", initialTimeZone="UTC", confirmationTimeZone="UTC")
+        return result
+
+    def parse(self, value):
+        return subject.parse_report(json.dumps(value).encode(), self.run_id)
+
+    def test_only_explicit_fresh_arm64_github_host_is_allowed(self):
+        env = {"GITHUB_ACTIONS": "true", "RUNNER_OS": "macOS", "RUNNER_ARCH": "ARM64",
+               "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_TEMP": str(self.root)}
+        subject.require_ci(env, "darwin")
+        for key in env:
+            self.error("FRESH_GITHUB_HOSTED_MAC_ARM64_CI_REQUIRED", lambda key=key: subject.require_ci({**env, key: "" if key == "RUNNER_TEMP" else "other"}, "darwin"))
+        self.error("FRESH_GITHUB_HOSTED_MAC_ARM64_CI_REQUIRED", lambda: subject.require_ci(env, "win32"))
+
+    def test_local_cli_refusal_cannot_compile_or_start_client(self):
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(subject.subprocess, "Popen") as popen, contextlib.redirect_stdout(output):
+            self.assertEqual(subject.main(["--app", "/example/Claude.app", "--archive", "/example/Claude.zip", "--session", "/example/new"]), 2)
+        popen.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue())["code"], "FRESH_GITHUB_HOSTED_MAC_ARM64_CI_REQUIRED")
+
+    def test_session_creation_stays_in_new_explicit_temp_directory(self):
+        session = subject.new_session(str(self.root / "session"), str(self.root))
+        self.assertEqual(list(path.name for path in session.iterdir()), ["temp"])
+        self.error("NEW_ABSOLUTE_CI_SESSION_REQUIRED", lambda: subject.new_session(str(session), str(self.root)))
+        self.error("SESSION_OUTSIDE_APPROVED_RUNNER_TEMP", lambda: subject.new_session(str(self.root.parent / "not-approved"), str(self.root)))
+
+    def test_settings_only_create_exact_new_profile_and_never_overwrite(self):
+        (self.root / "Library/Application Support").mkdir(parents=True)
+        profile = subject.write_fresh_settings(self.root)
+        self.assertEqual((profile / "developer_settings.json").read_bytes(), b'{"allowDevTools":true}\n')
+        self.error("EXISTING_DEFAULT_PROFILE_REFUSES_GUI_PROBE", lambda: subject.write_fresh_settings(self.root))
+        self.assertEqual({path.name for path in profile.iterdir()}, {"developer_settings.json"})
+
+    def test_any_known_existing_profile_blocks_before_new_settings(self):
+        (self.root / "Library/Application Support").mkdir(parents=True)
+        for index, path in enumerate(subject.fresh_candidates(self.root)):
+            with self.subTest(index=index):
+                path.mkdir(parents=True)
+                self.error("EXISTING_DEFAULT_PROFILE_REFUSES_GUI_PROBE", lambda: subject.require_fresh_profiles(self.root))
+                path.rmdir()
+
+    def test_success_requires_current_run_id_and_all_evidence(self):
+        self.assertEqual(self.parse(self.record())["status"], "READ_ONLY_RENDERER_METADATA_OBSERVED")
+        self.error("NATIVE_GUI_REPORT_IDENTITY_MISMATCH", lambda: self.parse({**self.record(), "runID": "b" * 32}))
+        for key in ("targetIdentified", "metadataReadbackAccepted", "consoleOutputContainerIdentified", "freshMarkersVerified", "cleanupVerified"):
+            self.error("NATIVE_GUI_READBACK_EVIDENCE_INCOMPLETE", lambda key=key: self.parse({**self.record(), key: False}))
+
+    def test_source_and_permission_scope_cannot_be_borrowed_from_other_process(self):
+        for key, value in (("source", "SYNTHETIC_FIXED_FIXTURE"), ("permissionsScope", "SOME_OTHER_BROKER")):
+            self.error("NATIVE_GUI_REPORT_IDENTITY_MISMATCH", lambda key=key, value=value: self.parse({**self.record(), key: value}))
+
+    def test_origin_and_two_readback_consistency_are_required(self):
+        self.error("NATIVE_GUI_ORIGIN_NOT_ALLOWLISTED", lambda: self.parse({**self.record(), "originCategory": "OTHER"}))
+        self.error("NATIVE_GUI_TIMEZONE_CONFIRMATION_INVALID", lambda: self.parse({**self.record(), "confirmationTimeZone": "America/New_York"}))
+        self.error("NATIVE_GUI_TIMEZONE_CONFIRMATION_INVALID", lambda: self.parse({**self.record(), "initialTimeZone": "https://example.test", "confirmationTimeZone": "https://example.test"}))
+
+    def test_no_success_can_claim_override_native_hardware_or_business_session(self):
+        for key in subject.ALWAYS_FALSE:
+            self.error("NATIVE_GUI_REPORT_SCOPE_OVERCLAIM", lambda key=key: self.parse({**self.record(), key: True}))
+
+    def test_no_paths_raw_tree_console_or_credentials_allowed_in_report(self):
+        for key in ("path", "rawAXTree", "consoleOutput", "cookie", "token", "url", "clipboard"):
+            self.error("NATIVE_GUI_REPORT_UNKNOWN_FIELD", lambda key=key: self.parse({**self.record(), key: "SYNTHETIC_PRIVATE"}))
+
+    def test_numeric_boolean_duplicate_json_and_unbounded_report_are_rejected(self):
+        self.error("NATIVE_GUI_REPORT_BOOLEAN_INVALID", lambda: self.parse({**self.record(), "cleanupVerified": 1}))
+        self.error("NATIVE_GUI_REPORT_DUPLICATE_FIELD", lambda: subject.parse_report(b'{"schema":"one","schema":"two"}', self.run_id))
+        self.error("NATIVE_GUI_REPORT_LIMIT", lambda: subject.parse_report(b"x" * 8193, self.run_id))
+
+    def test_failures_remain_failures_and_preserve_bounded_fixed_stage(self):
+        value = {**self.record(), "status": "NOT_ACCEPTED", "code": "BUILTIN_DEVTOOLS_WINDOWS_NOT_IDENTIFIED",
+                 "phase": "OPENING_BUILTIN_DEVTOOLS", "devToolsOpened": False, "targetIdentified": False,
+                 "metadataReadbackAccepted": False, "cleanupVerified": False}
+        self.assertEqual(self.parse(value)["status"], "NOT_ACCEPTED")
+        self.error("NATIVE_GUI_REPORT_SYMBOLIC_CODE_INVALID", lambda: self.parse({**value, "code": "/raw/path/error"}))
+
+    def test_no_optional_capture_permission_requirement_is_invented(self):
+        value = {**self.record(), "screenCaptureAccess": False}
+        self.assertEqual(self.parse(value)["status"], "READ_ONLY_RENDERER_METADATA_OBSERVED")
+
+    def test_hash_reader_is_bounded_and_uses_actual_bytes(self):
+        import hashlib
+        value, size = subject.stream_hash(io.BytesIO(b"SYNTHETIC"), 16, float("inf"))
+        self.assertEqual(value, hashlib.sha256(b"SYNTHETIC").hexdigest())
+        self.assertEqual(size, 9)
+        self.error("OFFICIAL_SOURCE_SIZE_LIMIT", lambda: subject.stream_hash(io.BytesIO(b"x" * 20), 16, float("inf")))
+        self.error("OFFICIAL_SOURCE_HASH_TIME_LIMIT", lambda: subject.stream_hash(io.BytesIO(b"x"), 16, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

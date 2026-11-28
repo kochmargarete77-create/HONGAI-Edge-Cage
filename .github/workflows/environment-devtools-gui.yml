@@ -1,0 +1,41 @@
+name: Official Desktop built-in DevTools GUI read-only probe
+on:
+  push:
+    branches: [native-desktop-development]
+    paths: ['native-desktop/environment-devtools-gui-probe/**', '.github/workflows/environment-devtools-gui.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  official-gui-stage1:
+    runs-on: macos-15
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: native-desktop/environment-devtools-gui-probe
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Use normal signed official client and current broker permissions
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TMPDIR="$RUNNER_TEMP/hongai-gui-probe-tmp/"
+          mkdir -p "$TMPDIR" dist
+          python3 -m unittest discover -s . -p 'test_*.py' -v >dist/gui-protocol-tests.txt 2>&1
+          official="$(mktemp -d "$RUNNER_TEMP/hongai-official-gui-XXXXXX")"
+          python3 ../environment-capabilities/fetch_official.py --platform mac --directory "$official" >dist/official-source.json
+          python3 ../environment-capabilities/validate_mac_archive.py "$official/Claude.zip" >dist/archive-preflight.json
+          expanded="$(mktemp -d "$official/expanded-XXXXXX")"
+          ditto -x -k "$official/Claude.zip" "$expanded"
+          session="$RUNNER_TEMP/hongai-devtools-gui-session-$GITHUB_RUN_ID"
+          python3 run_gui_probe.py --app "$expanded/Claude.app" --archive "$official/Claude.zip" --session "$session" >dist/official-gui-stage1.json
+      - name: Upload bounded metadata only
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: official-devtools-gui-macos-15-arm64
+          path: |
+            native-desktop/environment-devtools-gui-probe/dist/*.json
+            native-desktop/environment-devtools-gui-probe/dist/*tests.txt

@@ -1,0 +1,464 @@
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <dispatch/dispatch.h>
+#include <libproc.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/proc_info.h>
+#include <time.h>
+#include <unistd.h>
+
+// Disposable CI only. All AX strings remain transient; output is fixed metadata.
+static NSMutableDictionary *Report;
+static NSMutableDictionary<NSNumber *, NSDictionary *> *Owned;
+static NSRunningApplication *Official;
+static NSString *BundlePath, *ExecutablePath;
+static double Deadline, PhaseDeadline;
+static pid_t RootPID;
+static BOOL LaunchRequested;
+static AXUIElementRef InputApp, InputWindow, InputPrompt;
+
+static NSNumber *B(BOOL value) { return value ? @YES : @NO; }
+static double Now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static void Fail(NSString *code) { @throw [NSException exceptionWithName:@"ProbeFailure" reason:code userInfo:nil]; }
+static BOOL Env(NSString *name, NSString *expected) { return [[NSProcessInfo.processInfo.environment objectForKey:name] isEqualToString:expected]; }
+static void Stage(NSString *value) { Report[@"phase"] = value; PhaseDeadline = MIN(Deadline, Now() + 10); }
+static void Check(void) {
+    if (Now() >= Deadline) Fail(@"GUI_PROBE_LIFETIME_LIMIT");
+    if (PhaseDeadline > 0 && Now() >= PhaseDeadline) Fail(@"GUI_PHASE_TIME_LIMIT");
+    struct pollfd input = { STDIN_FILENO, POLLIN | POLLHUP, 0 };
+    if (poll(&input, 1, 0) > 0 && (input.revents & (POLLIN | POLLHUP))) {
+        char data[64]; ssize_t n = read(STDIN_FILENO, data, sizeof(data));
+        if (n == 0) Fail(@"GUI_PROBE_CANCELLED_BY_EOF");
+        Fail(@"GUI_PROBE_CANCELLED_BY_CONTROL");
+    }
+}
+static void Pause(double seconds) {
+    double end = Now() + seconds;
+    while (Now() < end) {
+        Check();
+        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+    }
+}
+static NSString *Canonical(NSString *path) { return [[NSURL fileURLWithPath:path] URLByResolvingSymlinksInPath].path; }
+static NSDictionary *Process(pid_t pid) {
+    struct proc_bsdinfo info;
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info) ||
+        proc_pidpath(pid, path, sizeof(path)) <= 0) return nil;
+    NSString *value = [[NSString alloc] initWithUTF8String:path];
+    if (!value) return nil;
+    return @{@"parent": @(info.pbi_ppid), @"seconds": @(info.pbi_start_tvsec),
+             @"micros": @(info.pbi_start_tvusec), @"path": Canonical(value)};
+}
+static BOOL Same(NSDictionary *one, NSDictionary *two) {
+    return one && two && [one[@"seconds"] isEqual:two[@"seconds"]] &&
+           [one[@"micros"] isEqual:two[@"micros"]] && [one[@"path"] isEqual:two[@"path"]];
+}
+static BOOL InsideBundle(NSDictionary *process) {
+    return [process[@"path"] hasPrefix:[BundlePath stringByAppendingString:@"/"]];
+}
+static NSDictionary<NSNumber *, NSDictionary *> *Snapshot(void) {
+    int capacity = proc_listallpids(NULL, 0);
+    if (capacity < 0 || capacity > 32768) Fail(@"PROCESS_SNAPSHOT_LIMIT");
+    capacity += 128;
+    pid_t *pids = calloc((size_t)capacity, sizeof(pid_t));
+    if (!pids) Fail(@"PROCESS_SNAPSHOT_UNAVAILABLE");
+    int count = proc_listallpids(pids, capacity * (int)sizeof(pid_t));
+    if (count < 0 || count >= capacity) { free(pids); Fail(@"PROCESS_SNAPSHOT_UNAVAILABLE"); }
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    double end = Now() + 3;
+    for (int i = 0; i < count; i++) {
+        if ((i % 32) == 0 && Now() >= end) { free(pids); Fail(@"PROCESS_SNAPSHOT_TIME_LIMIT"); }
+        if (pids[i] <= 1) continue;
+        NSDictionary *entry = Process(pids[i]);
+        if (entry) result[@(pids[i])] = entry;
+    }
+    free(pids); return result;
+}
+static void Track(NSDictionary<NSNumber *, NSDictionary *> *rows) {
+    for (NSNumber *pid in Owned.allKeys) {
+        if (rows[pid] && !Same(Owned[pid], rows[pid])) Fail(@"OWNED_PROCESS_IDENTITY_CHANGED");
+    }
+    BOOL changed = YES;
+    while (changed) {
+        changed = NO;
+        for (NSNumber *pid in rows) {
+            NSDictionary *entry = rows[pid];
+            NSNumber *parent = entry[@"parent"];
+            if (!Owned[pid] && InsideBundle(entry) && Same(Owned[parent], rows[parent])) {
+                Owned[pid] = entry; changed = YES;
+            }
+        }
+    }
+}
+static void Liveness(void) {
+    Check(); NSDictionary *current = Process(RootPID);
+    if (!Same(Owned[@(RootPID)], current)) {
+        Report[@"rootTerminationObserved"] = B(current == nil);
+        for (NSNumber *pid in Snapshot()) {
+            NSDictionary *candidate = Process(pid.intValue);
+            if (!Owned[pid] && [candidate[@"path"] isEqual:ExecutablePath]) Fail(@"PROCESS_HANDOFF_UNRESOLVED");
+        }
+        Fail(current ? @"OWNED_PROCESS_IDENTITY_CHANGED" : @"OFFICIAL_GUI_PROCESS_EXITED");
+    }
+    Track(Snapshot());
+}
+static void RequireAXOwner(AXUIElementRef element) {
+    Check(); pid_t pid = 0;
+    if (!element || AXUIElementGetPid(element, &pid) != kAXErrorSuccess || pid <= 1 ||
+        !Same(Owned[@(pid)], Process(pid))) Fail(@"AX_ELEMENT_OWNER_NOT_VERIFIED");
+}
+static id AX(AXUIElementRef element, CFStringRef attribute) {
+    RequireAXOwner(element); AXUIElementSetMessagingTimeout(element, 0.2f);
+    CFTypeRef value = NULL;
+    if (AXUIElementCopyAttributeValue(element, attribute, &value) != kAXErrorSuccess || !value) return nil;
+    return CFBridgingRelease(value);
+}
+static NSString *AXString(AXUIElementRef element, CFStringRef attribute, NSUInteger limit) {
+    id value = AX(element, attribute);
+    if (![value isKindOfClass:NSString.class] || [value length] > limit) return nil;
+    return value;
+}
+static NSArray *AXChildren(AXUIElementRef element, CFStringRef attribute) {
+    RequireAXOwner(element); AXUIElementSetMessagingTimeout(element, 0.2f);
+    CFIndex count = 0;
+    if (AXUIElementGetAttributeValueCount(element, attribute, &count) != kAXErrorSuccess) return @[];
+    if (count < 0 || count > 512) Fail(@"AX_CHILDREN_LIMIT");
+    if (count == 0) return @[];
+    NSMutableArray *result = [NSMutableArray array];
+    for (CFIndex start = 0; start < count; start += 64) {
+        Check(); CFArrayRef array = NULL;
+        if (AXUIElementCopyAttributeValues(element, attribute, start, MIN((CFIndex)64, count - start), &array) != kAXErrorSuccess || !array) return @[];
+        [result addObjectsFromArray:CFBridgingRelease(array)];
+    }
+    return result;
+}
+static NSArray *WalkExcluding(AXUIElementRef element, AXUIElementRef excluded) {
+    NSMutableArray *result = [NSMutableArray array];
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:@{ @"element": (__bridge id)element, @"depth": @0 }];
+    for (NSUInteger index = 0; index < queue.count; index++) {
+        Check(); if (index >= 512) Fail(@"AX_TRAVERSAL_LIMIT");
+        NSDictionary *node = queue[index];
+        AXUIElementRef value = (__bridge AXUIElementRef)node[@"element"];
+        if (excluded && CFEqual(value, excluded)) continue;
+        [result addObject:(__bridge id)value];
+        NSUInteger depth = [node[@"depth"] unsignedIntegerValue];
+        if (depth >= 12) continue;
+        for (id child in AXChildren(value, kAXChildrenAttribute)) {
+            if (CFGetTypeID((__bridge CFTypeRef)child) != AXUIElementGetTypeID()) continue;
+            [queue addObject:@{@"element": child, @"depth": @(depth + 1)}];
+            if (queue.count > 512) Fail(@"AX_TRAVERSAL_LIMIT");
+        }
+    }
+    return result;
+}
+static NSArray *Walk(AXUIElementRef element) { return WalkExcluding(element, NULL); }
+static void CheckInputFocus(void) {
+    if (!InputWindow || !InputApp) return;
+    id window = AX(InputApp, kAXFocusedWindowAttribute);
+    if (!window || !CFEqual((__bridge CFTypeRef)window, InputWindow)) Fail(@"DEVTOOLS_INPUT_WINDOW_FOCUS_CHANGED");
+    if (InputPrompt) {
+        id prompt = AX(InputApp, kAXFocusedUIElementAttribute);
+        if (!prompt || !CFEqual((__bridge CFTypeRef)prompt, InputPrompt)) Fail(@"DEVTOOLS_INPUT_PROMPT_FOCUS_CHANGED");
+    }
+}
+static void Key(CGKeyCode key, CGEventFlags flags) {
+    Liveness(); CheckInputFocus();
+    CGEventRef down = CGEventCreateKeyboardEvent(NULL, key, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(NULL, key, false);
+    if (!down || !up) { if (down) CFRelease(down); if (up) CFRelease(up); Fail(@"PUBLIC_KEY_EVENT_UNAVAILABLE"); }
+    CGEventSetFlags(down, flags); CGEventSetFlags(up, flags);
+    CGEventPostToPid(RootPID, down); CGEventPostToPid(RootPID, up);
+    CFRelease(down); CFRelease(up); Report[@"keyboardEventsSent"] = @YES;
+    Pause(0.12);
+}
+static void Text(NSString *text) {
+    if (text.length > 2048) Fail(@"FIXED_CONSOLE_EXPRESSION_LIMIT");
+    for (NSUInteger start = 0; start < text.length; start += 16) {
+        Liveness(); CheckInputFocus(); NSUInteger count = MIN((NSUInteger)16, text.length - start);
+        UniChar characters[16]; [text getCharacters:characters range:NSMakeRange(start, count)];
+        CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
+        if (!down || !up) { if (down) CFRelease(down); if (up) CFRelease(up); Fail(@"PUBLIC_UNICODE_EVENT_UNAVAILABLE"); }
+        CGEventKeyboardSetUnicodeString(down, count, characters);
+        CGEventKeyboardSetUnicodeString(up, count, characters);
+        CGEventPostToPid(RootPID, down); CGEventPostToPid(RootPID, up);
+        CFRelease(down); CFRelease(up); Report[@"keyboardEventsSent"] = @YES;
+        Pause(0.01);
+    }
+}
+static AXUIElementRef ConsolePrompt(AXUIElementRef window) {
+    for (id value in Walk(window)) {
+        AXUIElementRef entry = (__bridge AXUIElementRef)value;
+        NSString *role = AXString(entry, kAXRoleAttribute, 80);
+        if (![role isEqualToString:@"AXTextArea"] && ![role isEqualToString:@"AXTextField"]) continue;
+        NSString *description = AXString(entry, kAXDescriptionAttribute, 256);
+        NSString *title = AXString(entry, kAXTitleAttribute, 256);
+        if ([description isEqualToString:@"Console prompt"] || [title isEqualToString:@"Console prompt"])
+            return (AXUIElementRef)CFRetain(entry);
+    }
+    return NULL;
+}
+static AXUIElementRef OutputContainer(AXUIElementRef prompt) {
+    AXUIElementRef cursor = (AXUIElementRef)CFRetain(prompt);
+    for (NSUInteger depth = 0; depth < 10; depth++) {
+        NSString *identifier = AXString(cursor, CFSTR("AXDOMIdentifier"), 128);
+        if (!identifier) identifier = AXString(cursor, kAXIdentifierAttribute, 128);
+        if ([identifier isEqualToString:@"console-messages"]) return cursor;
+        id parent = AX(cursor, kAXParentAttribute);
+        if (!parent || CFGetTypeID((__bridge CFTypeRef)parent) != AXUIElementGetTypeID()) break;
+        AXUIElementRef next = (AXUIElementRef)CFRetain((__bridge CFTypeRef)parent);
+        CFRelease(cursor); cursor = next;
+    }
+    CFRelease(cursor); return NULL;
+}
+static void Focus(AXUIElementRef appAX, AXUIElementRef window, AXUIElementRef prompt) {
+    Liveness();
+    AXUIElementPerformAction(window, kAXRaiseAction);
+    AXUIElementSetAttributeValue(window, kAXMainAttribute, kCFBooleanTrue);
+    if (AXUIElementSetAttributeValue(prompt, kAXFocusedAttribute, kCFBooleanTrue) != kAXErrorSuccess)
+        Fail(@"DEVTOOLS_CONSOLE_FOCUS_NOT_SET");
+    id focused = AX(appAX, kAXFocusedUIElementAttribute);
+    id focusedWindow = AX(appAX, kAXFocusedWindowAttribute);
+    if (!focused || !focusedWindow || !CFEqual((__bridge CFTypeRef)focused, prompt) ||
+        !CFEqual((__bridge CFTypeRef)focusedWindow, window)) Fail(@"DEVTOOLS_CONSOLE_FOCUS_NOT_VERIFIED");
+    Report[@"consoleFocusVerified"] = @YES;
+}
+static NSString *Expression(NSString *marker) {
+    // Split the marker in the echoed source so only a freshly executed log
+    // contains the contiguous expected marker. No DOM/body/cookies read.
+    NSString *one = [marker substringToIndex:marker.length / 2];
+    NSString *two = [marker substringFromIndex:marker.length / 2];
+    return [NSString stringWithFormat:
+        @"(()=>{const m='%@'+'%@';console.log(m+' '+JSON.stringify({marker:m,origin:location.origin==='https://claude.ai'?'CLAUDE_HTTPS':'OTHER',topLevel:window===window.top,unauthenticatedRoute:/^\\/(login|signup|welcome|auth|oauth)(\\/|$)/.test(location.pathname),zone:Intl.DateTimeFormat().resolvedOptions().timeZone}));return undefined})()", one, two];
+}
+static NSDictionary *ParseMetadata(NSString *text, NSString *marker) {
+    NSString *prefix = [marker stringByAppendingString:@" "];
+    if (![text hasPrefix:prefix] || text.length > 2048) return nil;
+    NSData *data = [[text substringFromIndex:prefix.length] dataUsingEncoding:NSUTF8StringEncoding];
+    id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![object isKindOfClass:NSDictionary.class] || [object count] != 5) return nil;
+    NSDictionary *value = object;
+    if (![[NSSet setWithArray:value.allKeys] isEqualToSet:[NSSet setWithArray:@[@"marker", @"origin", @"topLevel", @"unauthenticatedRoute", @"zone"]]] ||
+        ![value[@"marker"] isEqualToString:marker] ||
+        ![@[@"CLAUDE_HTTPS", @"OTHER"] containsObject:value[@"origin"]] ||
+        CFGetTypeID((__bridge CFTypeRef)value[@"topLevel"]) != CFBooleanGetTypeID() ||
+        CFGetTypeID((__bridge CFTypeRef)value[@"unauthenticatedRoute"]) != CFBooleanGetTypeID() ||
+        ![value[@"zone"] isKindOfClass:NSString.class]) return nil;
+    NSString *zone = value[@"zone"];
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+-/"];
+    if (zone.length < 1 || zone.length > 96 || [zone rangeOfCharacterFromSet:allowed.invertedSet].location != NSNotFound) return nil;
+    return value;
+}
+static NSString *BoundedConsoleText(AXUIElementRef element) {
+    id count = AX(element, kAXNumberOfCharactersAttribute);
+    if (![count isKindOfClass:NSNumber.class] || [count integerValue] < 1 || [count integerValue] > 2048) return nil;
+    CFRange range = CFRangeMake(0, [count longValue]);
+    AXValueRef request = AXValueCreate(kAXValueCFRangeType, &range);
+    if (!request) Fail(@"AX_BOUNDED_TEXT_REQUEST_UNAVAILABLE");
+    CFTypeRef value = NULL;
+    Check(); AXUIElementSetMessagingTimeout(element, 0.2f);
+    AXError error = AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute, request, &value);
+    CFRelease(request);
+    if (error != kAXErrorSuccess || !value) return nil;
+    id text = CFBridgingRelease(value);
+    return [text isKindOfClass:NSString.class] && [text length] <= 2048 ? text : nil;
+}
+static NSDictionary *ConsoleMetadata(AXUIElementRef output, AXUIElementRef prompt, NSString *marker) {
+    for (id entry in WalkExcluding(output, prompt)) {
+        AXUIElementRef element = (__bridge AXUIElementRef)entry;
+        if (![AXString(element, kAXRoleAttribute, 80) isEqualToString:@"AXStaticText"]) continue;
+        NSDictionary *value = ParseMetadata(BoundedConsoleText(element), marker);
+        if (value) return value;
+    }
+    return nil;
+}
+static NSDictionary *ReadMetadata(AXUIElementRef appAX, AXUIElementRef window, NSString *marker) {
+    AXUIElementRef prompt = ConsolePrompt(window);
+    if (!prompt) return nil;
+    Report[@"consolePromptIdentified"] = @YES;
+    AXUIElementRef output = OutputContainer(prompt);
+    if (!output) { CFRelease(prompt); return nil; }
+    Report[@"consoleOutputContainerIdentified"] = @YES;
+    @try {
+        Focus(appAX, window, prompt);
+        InputPrompt = prompt;
+        Text(Expression(marker));
+        if (ConsoleMetadata(output, prompt, marker)) Fail(@"PRE_SUBMISSION_MARKER_ALREADY_PRESENT");
+        Focus(appAX, window, prompt); Key(36, 0); // Return, without clipboard use.
+        double end = MIN(Deadline, Now() + 10);
+        while (Now() < end) {
+            Liveness();
+            NSDictionary *metadata = ConsoleMetadata(output, prompt, marker);
+            if (metadata) return metadata;
+            Pause(0.2);
+        }
+        return nil;
+    } @finally { InputPrompt = NULL; CFRelease(prompt); CFRelease(output); }
+}
+static BOOL Cleanup(void) {
+    if (!RootPID) return !LaunchRequested; // An unfinished request is not verified cleanup.
+    @try {
+        for (NSUInteger round = 0; round < 2; round++) {
+            NSDictionary *rows = Snapshot(); Track(rows);
+            NSMutableArray *order = [Owned.allKeys mutableCopy];
+            [order removeObject:@(RootPID)]; [order addObject:@(RootPID)];
+            for (NSNumber *pid in order) if (Same(Owned[pid], rows[pid])) kill(pid.intValue, round ? SIGKILL : SIGTERM);
+            double end = Now() + (round ? 2 : 4);
+            while (Now() < end) {
+                BOOL remaining = NO; rows = Snapshot();
+                for (NSNumber *pid in Owned) if (Same(Owned[pid], rows[pid])) remaining = YES;
+                if (!remaining) {
+                    for (NSDictionary *entry in rows.allValues) if (InsideBundle(entry)) return NO;
+                    return YES;
+                }
+                usleep(50000);
+            }
+        }
+    } @catch (NSException *error) { (void)error; return NO; }
+    return NO;
+}
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        Report = [@{@"schema": @"hongai.official-devtools-gui-probe.v1", @"source": @"PUBLIC_BUILTIN_DEVTOOLS_GUI",
+                    @"status": @"NOT_ACCEPTED", @"phase": @"PREFLIGHT", @"code": @"NOT_STARTED",
+                    @"permissionsScope": @"CURRENT_GUI_BROKER_ONLY", @"permissionsCheckedHere": @NO,
+                    @"settingsWritten": @NO, @"devToolsOpened": @NO, @"targetIdentified": @NO,
+                    @"metadataReadbackAccepted": @NO, @"overrideRequested": @NO, @"readbackChanged": @NO,
+                    @"consolePromptIdentified": @NO, @"consoleOutputContainerIdentified": @NO, @"consoleFocusVerified": @NO,
+                    @"restored": @NO, @"cleanupVerified": @NO, @"rootTerminationObserved": @NO,
+                    @"keyboardEventsSent": @NO, @"promptRequested": @NO, @"tccModified": @NO,
+                    @"clipboardReadOrWritten": @NO, @"pageBodyOrNetworkRead": @NO,
+                    @"nativeHardwareReadsCovered": @NO, @"helperAndMcpReadsCovered": @NO,
+                    @"accountBusinessTested": @NO, @"fullEnvironmentAccepted": @NO,
+                    @"firstLaunchReadsCovered": @NO, @"officialCodeModified": @NO} mutableCopy];
+        Owned = [NSMutableDictionary dictionary]; Deadline = Now() + 140;
+        NSString *errorCode = nil;
+        @try {
+            if (argc != 6 || !Env(@"GITHUB_ACTIONS", @"true") || !Env(@"RUNNER_OS", @"macOS") ||
+                !Env(@"RUNNER_ENVIRONMENT", @"github-hosted")) Fail(@"DISPOSABLE_GITHUB_MACOS_CI_REQUIRED");
+            if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 15)
+                Fail(@"FIRST_GUI_TRIAL_MACOS15_REQUIRED");
+            BundlePath = Canonical([NSString stringWithUTF8String:argv[1]]);
+            ExecutablePath = Canonical([NSString stringWithUTF8String:argv[2]]);
+            NSString *runID = [NSString stringWithUTF8String:argv[3]];
+            NSString *nonceOne = [NSString stringWithUTF8String:argv[4]];
+            NSString *nonceTwo = [NSString stringWithUTF8String:argv[5]];
+            NSCharacterSet *nonHex = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet];
+            for (NSString *value in @[runID ?: @"", nonceOne ?: @"", nonceTwo ?: @""]) {
+                if (value.length != 32 || [value rangeOfCharacterFromSet:nonHex].location != NSNotFound) Fail(@"UNIQUE_MARKERS_REQUIRED");
+            }
+            if ([nonceOne isEqualToString:nonceTwo] || [runID isEqualToString:nonceOne] || [runID isEqualToString:nonceTwo]) Fail(@"UNIQUE_MARKERS_REQUIRED");
+            Report[@"runID"] = runID;
+            BOOL ax = AXIsProcessTrusted(), events = CGPreflightPostEventAccess();
+            Report[@"accessibilityTrusted"] = B(ax); Report[@"postEventAccess"] = B(events);
+            Report[@"screenCaptureAccess"] = B(CGPreflightScreenCaptureAccess());
+            Report[@"permissionsCheckedHere"] = @YES;
+            if (!ax || !events) Fail(@"OWN_GUI_PERMISSIONS_NOT_AVAILABLE");
+            for (NSDictionary *entry in Snapshot().allValues) if (InsideBundle(entry)) Fail(@"EXISTING_OFFICIAL_PROCESS_REFUSES_GUI_TEST");
+            NSBundle *bundle = [NSBundle bundleWithPath:BundlePath];
+            if (![bundle.bundleIdentifier isEqualToString:@"com.anthropic.claudefordesktop"] ||
+                ![Canonical(bundle.executablePath) isEqualToString:ExecutablePath]) Fail(@"OFFICIAL_APPLICATION_IDENTITY_MISMATCH");
+            [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+            Stage(@"NORMAL_NS_WORKSPACE_LAUNCH");
+            NSWorkspaceOpenConfiguration *configuration = [NSWorkspaceOpenConfiguration configuration];
+            configuration.arguments = @[]; configuration.createsNewApplicationInstance = YES;
+            configuration.allowsRunningApplicationSubstitution = NO; configuration.addsToRecentItems = NO;
+            configuration.promptsUserIfNeeded = NO;
+            __block BOOL completed = NO; __block BOOL launchFailed = NO;
+            NSDate *requested = [NSDate date];
+            LaunchRequested = YES;
+            [[NSWorkspace sharedWorkspace] openApplicationAtURL:[NSURL fileURLWithPath:BundlePath]
+                configuration:configuration completionHandler:^(NSRunningApplication *application, NSError *error) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        Official = application; launchFailed = (error != nil || application == nil); completed = YES;
+                    });
+                }];
+            double launchEnd = MIN(Deadline, Now() + 20);
+            while (!completed && Now() < launchEnd) Pause(0.05);
+            if (!completed || launchFailed || !Official || [Official isTerminated]) Fail(@"NORMAL_NS_WORKSPACE_LAUNCH_FAILED");
+            if (![Canonical(Official.bundleURL.path) isEqualToString:BundlePath] ||
+                ![Canonical(Official.executableURL.path) isEqualToString:ExecutablePath] || !Official.launchDate ||
+                [Official.launchDate timeIntervalSinceDate:requested] < -1.5) Fail(@"RETURNED_APPLICATION_IDENTITY_NOT_VERIFIED");
+            RootPID = Official.processIdentifier;
+            NSDictionary *entry = Process(RootPID);
+            if (RootPID <= 1 || ![entry[@"path"] isEqualToString:ExecutablePath]) Fail(@"RETURNED_PID_IDENTITY_NOT_VERIFIED");
+            double started = [entry[@"seconds"] doubleValue] + [entry[@"micros"] doubleValue] / 1e6;
+            if (started < requested.timeIntervalSince1970 - 1.5 || started > NSDate.date.timeIntervalSince1970 + 1)
+                Fail(@"RETURNED_PID_START_TIME_NOT_VERIFIED");
+            Owned[@(RootPID)] = entry;
+            [Official activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+            AXUIElementRef appAX = AXUIElementCreateApplication(RootPID);
+            @try {
+                Stage(@"OPENING_BUILTIN_DEVTOOLS"); Pause(3);
+                NSArray *candidates = @[];
+                for (NSUInteger attempt = 0; attempt < 2 && !candidates.count; attempt++) {
+                    Stage(attempt ? @"OPENING_DOCUMENTED_LEGACY_DEVTOOLS_SHORTCUT" : @"OPENING_DOCUMENTED_DEVTOOLS_SHORTCUT");
+                    CGEventFlags flags = kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate;
+                    if (attempt) flags |= kCGEventFlagMaskShift;
+                    Report[@"shortcutCandidate"] = attempt ? @"MCP_LEGACY_CMD_OPTION_SHIFT_I" : @"MCP_CURRENT_CMD_OPTION_I";
+                    Key(34, flags);
+                    double openEnd = MIN(Deadline, Now() + 5);
+                    while (Now() < openEnd) {
+                        Liveness(); NSMutableArray *found = [NSMutableArray array];
+                        for (id value in AXChildren(appAX, kAXWindowsAttribute)) {
+                            NSString *title = AXString((__bridge AXUIElementRef)value, kAXTitleAttribute, 512);
+                            if ([title hasPrefix:@"DevTools"]) [found addObject:value];
+                        }
+                        if (found.count) { candidates = found; break; }
+                        Pause(0.2);
+                    }
+                }
+                if (!candidates.count || candidates.count > 4) Fail(@"BUILTIN_DEVTOOLS_WINDOWS_NOT_IDENTIFIED");
+                Report[@"devToolsOpened"] = @YES; Stage(@"READING_FRESH_CONTENT_RENDERER_METADATA");
+                NSMutableArray *matched = [NSMutableArray array];
+                for (id value in candidates) {
+                    Stage(@"READING_DEVTOOLS_WINDOW_METADATA");
+                    AXUIElementRef window = (__bridge AXUIElementRef)value;
+                    InputApp = appAX; InputWindow = window; InputPrompt = NULL;
+                    AXUIElementPerformAction(window, kAXRaiseAction);
+                    AXUIElementSetAttributeValue(window, kAXMainAttribute, kCFBooleanTrue);
+                    Key(35, kCGEventFlagMaskCommand | kCGEventFlagMaskShift); // Public DevTools command menu.
+                    Text(@"Show Console"); Key(36, 0); Pause(0.5);
+                    NSString *first = [NSString stringWithFormat:@"HONGAI_%@_%@", runID, nonceOne];
+                    NSDictionary *before = ReadMetadata(appAX, window, first);
+                    if (![before[@"origin"] isEqualToString:@"CLAUDE_HTTPS"] || ![before[@"topLevel"] boolValue] ||
+                        ![before[@"unauthenticatedRoute"] boolValue]) continue;
+                    [matched addObject:@{@"window": value, @"before": before}];
+                }
+                if (matched.count != 1) Fail(matched.count ? @"MULTIPLE_CONTENT_TARGETS_AMBIGUOUS" : @"FRESH_UNAUTHENTICATED_CONTENT_TARGET_NOT_IDENTIFIED");
+                NSDictionary *before = matched[0][@"before"];
+                AXUIElementRef window = (__bridge AXUIElementRef)matched[0][@"window"];
+                InputWindow = window;
+                Stage(@"CONFIRMING_SAME_DEVTOOLS_WINDOW_METADATA");
+                NSString *second = [NSString stringWithFormat:@"HONGAI_%@_%@", runID, nonceTwo];
+                NSDictionary *after = ReadMetadata(appAX, window, second);
+                if (![after[@"origin"] isEqualToString:@"CLAUDE_HTTPS"] || ![after[@"topLevel"] boolValue] ||
+                    ![after[@"unauthenticatedRoute"] boolValue] || ![after[@"zone"] isEqualToString:before[@"zone"]])
+                    Fail(@"SAME_WINDOW_CONFIRMATION_READBACK_NOT_VERIFIED");
+                Report[@"targetIdentified"] = @YES; Report[@"metadataReadbackAccepted"] = @YES;
+                Report[@"originCategory"] = @"CLAUDE_HTTPS"; Report[@"initialTimeZone"] = before[@"zone"];
+                Report[@"confirmationTimeZone"] = after[@"zone"]; Report[@"freshMarkersVerified"] = @YES;
+                Report[@"sameDevToolsWindowObserved"] = @YES;
+            } @finally { InputApp = NULL; InputWindow = NULL; InputPrompt = NULL; CFRelease(appAX); }
+            Report[@"status"] = @"READ_ONLY_RENDERER_METADATA_OBSERVED";
+            Report[@"code"] = @"STAGE1_REAL_GUI_METADATA_READBACK";
+        } @catch (NSException *error) {
+            errorCode = [error.name isEqualToString:@"ProbeFailure"] ? error.reason : @"GUI_PROBE_UNAVAILABLE";
+            Report[@"code"] = errorCode;
+        }
+        Report[@"cleanupVerified"] = B(Cleanup());
+        if (![Report[@"cleanupVerified"] boolValue]) {
+            Report[@"status"] = @"NOT_ACCEPTED";
+            if (!errorCode) Report[@"code"] = @"OWNED_GUI_PROCESS_CLEANUP_REQUIRES_REVIEW";
+        }
+        NSData *output = [NSJSONSerialization dataWithJSONObject:Report options:0 error:NULL];
+        if (output) fwrite(output.bytes, 1, output.length, stdout);
+        fputc('\n', stdout); fflush(stdout);
+        return [Report[@"status"] isEqualToString:@"READ_ONLY_RENDERER_METADATA_OBSERVED"] ? 0 : 2;
+    }
+}

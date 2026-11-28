@@ -1,0 +1,38 @@
+# 官方内置 DevTools · Mac GUI Stage1 探针
+
+**研发 CI 探针，不是客户安装器。** 本阶段只证明正常无参数启动的官方应用里，是否能用公开 GUI 取得真实内容 renderer 的两次白名单元数据读回。不会修改时区；`overrideRequested/readbackChanged/restored=false`，不把只读结果冒充完整环境接入。
+
+## 命令与依赖
+
+只允许一次性 GitHub-hosted `macos-15` Apple Silicon 用户，必须同时满足原生 darwin 与 GHA/macOS/ARM64/hosted 环境标识；这些标识是防误用约束，不是密码学证明。禁止本机和客户账户执行。Python3 标准库、CI 现成 Apple clang/AppKit/ApplicationServices/CoreGraphics，无 pip/npm、无额外 Xcode 安装。
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 native-devtools-gui-probe/run_gui_probe.py \
+  --app "$HONGAI_OFFICIAL_CI_APP" \
+  --archive "$HONGAI_OFFICIAL_CI_ARCHIVE" \
+  --session "$RUNNER_TEMP/new-unique-gui-session" > gui-stage1.json
+```
+
+沿用 root 现有官方来源拉取、ZIP 安全预检、空目录提取流程。本轮固定 R8 官方 universal `7.37095.0`、ZIP SHA256 `800806556cacece6bdacbb9f3aef1849a9ed8d6fc2ee0eb2ed881a098d094eab`；不自动接受新版本。核对已提取主执行文件与该档案同一条目的实际 SHA，随后以既有官方 bundle/Team requirement 深度严格验签。复用项目 `native-capability-audit/audit_macos_app.py` 或发布 `environment-capabilities/audit_macos_app.py` 两个明确布局。签名不是 notarization，也不是账号或运行时验收。
+
+## 执行边界
+
+1. 已知默认 Claude、Claude-Data、官方容器资料目录必须全部不存在；只查存在性，不读内容。仅创建本轮新 `~/Library/Application Support/Claude/developer_settings.json`，内容 `{"allowDevTools":true}`，目录/文件独占创建，不覆盖任何旧资料，不删除 profile。参考 [MCP 官方调试指南](https://github.com/modelcontextprotocol/docs/blob/main/docs/tools/debugging.mdx)。这是一次性 CI 的明确例外，不能搬到客户已有资料上。
+2. 在私有新 session 编译并仅 ad-hoc 签名**自己的 GUI broker**。该同一程序先调用 `AXIsProcessTrusted`/`CGPreflightPostEventAccess`，缺权限即失败；屏幕捕获只单列值，不作必需条件。不请求授权、不改 TCC，不借用另一个测试进程的权限结论。
+3. 正常 NSWorkspace 激活官方 app，`arguments=[]`，不传 debugport、不改 HOME、不关系统安全、不改官方签名。核对真实 NSRunningApplication PID/启动时间和路径，按同启动身份记录 bundle 子进程。未知 PID 交接不继承归属、不杀未知新实例。
+4. 使用[当前 MCP 文档](https://modelcontextprotocol.io/docs/2026-07-28/tools/debugging#using-chrome-devtools)的 Command-Option-I；仅未观察到 DevTools 窗口时，再试 GitHub 旧文档的 Command-Option-Shift-I，最多两个明确来源的候选，并记录枚举。发出按键不代表打开成功，必须实际识别自身 AX 窗口、Console prompt、该 prompt 的 `console-messages` 祖先，且各 AX 对象的 PID 必须仍属于已核对本轮进程。DOM ID 未映射到 AX 标识或结构不明确时返回缺测，**不降级全树搜任意 marker**。AX 每阶段最多10秒，消息0.2秒，分页64，最多512节点/深12。控制台输出先取字符数，最多2048字符，再以有界 `AXStringForRange` 读取；不导出 AX 树、页面正文、网络正文、窗口 URL 或任意 console 文本。
+5. 固定只读表达式使用两个独立 nonce。完整 marker 在输入中分段拼接，完整预期 JSON 不在表达式里；提交 Return 前核对结果不存在，提交后仅在已识别输出区域解析当前 marker 的完整 JSON。排除输入 prompt 子树；命令 echo 无完整 marker；预先出现的 eager/旧结果拒绝。
+6. 现场读取仅为 origin 枚举、top-level 布尔、已知未登录路由布尔和 `Intl.DateTimeFormat().resolvedOptions().timeZone`。只有唯一 DevTools 内容窗口匹配 `https://claude.ai`、顶层、明确未登录路由后，再用第二 nonce 在同一窗口确认，才记只读 metadata 观察。iframe、titlebar、未知 origin、未知登录状态或多个内容候选都不认成功。**AX 窗口不是 CDP targetId**，本阶段不声称取得原生进程或所有 JS world 的身份。
+7. 不读写剪贴板、不用 AppleScript、不截图、不读取 Cookie/Token/配置内容，不调用网络业务接口。按目标 PID 发送有限键盘事件；每段输入前核对 DevTools 窗口/Console prompt 焦点，变化即停。默认资料由官方 app 正常生成，不归档、不删除。
+8. broker 工作期限140秒，随后精确 TERM/KILL 清理已核对 PID/启动时间/路径的本轮进程；wrapper165秒后发 stop，再给10秒收敛。超限无法确认清理就失败，不输出绿色。无全局 pkill，不碰远控/Clash。未完成的启动请求也不能记清理已验证。原始 stderr 丢弃，固定阶段和失败码保留。
+
+输出 schema `hongai.official-devtools-gui-probe.v1`。`settingsWritten`、`devToolsOpened`、`targetIdentified`、`metadataReadbackAccepted`、`cleanupVerified` 分开。成功状态仅 `READ_ONLY_RENDERER_METADATA_OBSERVED`；原生硬件/helper/MCP/账号业务/首次启动覆盖/完整环境始终 false。该阶段不做 Sensors/Protocol Monitor 时区覆盖，后续必须在真实只读接入成功后另行实现与验收，不能把 `restored=false` 解释成已完成复原。
+
+## 纯测试
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s native-devtools-gui-probe -p 'test_*.py' -v
+```
+
+测试只构造固定合成协议与本目录 `tmp` 中的普通文件，不编译/运行 macOS broker，不启动官方应用。纯测试通过不代表 GUI 已实际工作；首次原生 CI 的编译、窗口结构和实际读回都必须保留独立证据。
