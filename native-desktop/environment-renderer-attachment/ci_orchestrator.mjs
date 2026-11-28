@@ -4,11 +4,12 @@ import {resolve,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {probeRenderer} from './renderer_probe.mjs';
 import {acceptedCleanup,acceptedBaselineLaunch} from './launch_protocol.mjs';
+import {helperControl,boundedCleanup} from './helper_control.mjs';
 
 const directory=fileURLToPath(new URL('.',import.meta.url));
 const output=resolve(process.env.HONGAI_RENDERER_EVIDENCE??'');
 const baseline=process.env.HONGAI_RENDERER_STARTUP_MODE==='NORMAL_NO_ARGUMENT_BASELINE';
-let helper,ready=false,probe,buffer='',bytes=0,evidenceAllowed=false;
+let helper,control,ready=false,probe,buffer='',bytes=0,evidenceAllowed=false;
 const events=[];
 const symbolic = value => /^[A-Z0-9_]{1,100}$/.test(value??'')?value:'CI_PROBE_FAILED';
 async function main(){
@@ -25,12 +26,13 @@ async function main(){
   helper=spawn(program,args,{shell:false,windowsHide:true,stdio:['pipe','pipe','pipe']});
   const closed=new Promise(resolve=>helper.once('close',(code,signal)=>resolve({code,signal})));
   let readyResolve,readyReject; const isReady=new Promise((resolve,reject)=>{readyResolve=resolve;readyReject=reject;});
+  control=helperControl(helper.stdin,()=>{if(!ready)readyReject(Error('NATIVE_CI_CONTROL_PIPE_CLOSED'));});
   helper.stdout.setEncoding('utf8');
   helper.stdout.on('data',data=>{
-    bytes+=Buffer.byteLength(data);if(bytes>32768){events.push({type:'error',code:'LAUNCHER_OUTPUT_LIMIT'});readyReject(Error('LAUNCHER_OUTPUT_LIMIT'));helper.stdin.end();return;}
+    bytes+=Buffer.byteLength(data);if(bytes>32768){events.push({type:'error',code:'LAUNCHER_OUTPUT_LIMIT'});readyReject(Error('LAUNCHER_OUTPUT_LIMIT'));control.stop();return;}
     buffer+=data;
     for(;;){const end=buffer.indexOf('\n');if(end<0)break;const line=buffer.slice(0,end);buffer=buffer.slice(end+1);let event;
-      try{event=JSON.parse(line);}catch{events.push({type:'error',code:'LAUNCHER_OUTPUT_NOT_SYMBOLIC_JSON'});readyReject(Error('LAUNCHER_OUTPUT_NOT_SYMBOLIC_JSON'));helper.stdin.end();return;}
+      try{event=JSON.parse(line);}catch{events.push({type:'error',code:'LAUNCHER_OUTPUT_NOT_SYMBOLIC_JSON'});readyReject(Error('LAUNCHER_OUTPUT_NOT_SYMBOLIC_JSON'));control.stop();return;}
       events.push(event);
       if(event.type==='ready'){if(ready){readyReject(Error('LAUNCHER_DUPLICATE_READY'));return;}ready=true;readyResolve(event);}
       if(event.type==='error')readyReject(Error(symbolic(event.code)));
@@ -58,10 +60,10 @@ async function main(){
     if(!probe.rendererModelReadbackAccepted)throw Error('ACTUAL_RENDERER_MODEL_READBACK_NOT_ACCEPTED');
     }
   }catch(error){failure=error;}finally{
-    clearTimeout(timer);if(helper.stdin.writable)helper.stdin.end('stop\n');
-    cleanup=await Promise.race([closed,new Promise(resolve=>setTimeout(()=>resolve(null),30000))]);
+    clearTimeout(timer);control.stop('stop\n');
+    cleanup=await boundedCleanup(closed,30000);
   }
-  const cleanupAccepted=Boolean(cleanup&&acceptedCleanup(events,cleanup.code,cleanup.signal));
+  const cleanupAccepted=Boolean(cleanup&&!control.failed&&acceptedCleanup(events,cleanup.code,cleanup.signal));
   if(probe){probe.launcherSessionAccepted=cleanupAccepted;probe.testAccepted=cleanupAccepted&&!failure;await writeFile(join(output,baseline?'official-startup-baseline.json':'official-renderer-model-probe.json'),JSON.stringify(probe,null,2)+'\n',{flag:'wx'});}
   const lastError=events.findLast(x=>x.type==='error');
   const observed=lastError?.processExit;
@@ -73,14 +75,14 @@ async function main(){
   if(startupDiagnostics)startupDiagnostics.codes=Array.isArray(sd.codes)?sd.codes.filter(x=>typeof x==='string'&&/^[A-Z0-9_]{1,100}$/.test(x)).slice(0,12):[];
   const le=lastError?.launchServicesError;
   const launchServicesError=le&&typeof le.nativeErrorDomain==='string'&&/^[A-Z0-9_]{1,32}$/.test(le.nativeErrorDomain)&&Number.isInteger(le.nativeErrorCode)&&Math.abs(le.nativeErrorCode)<=2147483647?{domain:le.nativeErrorDomain,code:le.nativeErrorCode}:null;
-  await writeFile(join(output,'launcher-outcome.json'),JSON.stringify({cleanupAccepted,helperCleanupVerified,cleanupAcceptedMeaning:'ENTIRE_READY_FINISHED_EXIT_PROTOCOL_NOT_CLEANUP_ONLY',exitCode:cleanup?.code??null,signal:cleanup?.signal??null,readyReceived:ready,lastErrorCode:lastError?symbolic(lastError.code):null,phase:lastError?.phase?symbolic(lastError.phase):lastError?.stage?symbolic(lastError.stage):null,startupMethod:lastError?.startupMethod?symbolic(lastError.startupMethod):null,officialProcessExit,startupDiagnostics,launchServicesError},null,2)+'\n');
+  await writeFile(join(output,'launcher-outcome.json'),JSON.stringify({cleanupAccepted,helperCleanupVerified,helperControlPipeError:control.failed,cleanupAcceptedMeaning:'ENTIRE_READY_FINISHED_EXIT_PROTOCOL_NOT_CLEANUP_ONLY',exitCode:cleanup?.code??null,signal:cleanup?.signal??null,readyReceived:ready,lastErrorCode:lastError?symbolic(lastError.code):null,phase:lastError?.phase?symbolic(lastError.phase):lastError?.stage?symbolic(lastError.stage):null,startupMethod:lastError?.startupMethod?symbolic(lastError.startupMethod):null,officialProcessExit,startupDiagnostics,launchServicesError},null,2)+'\n');
   if(failure)throw failure;
   if(!cleanupAccepted)throw Error(lastError?symbolic(lastError.code):'OWNED_CI_CLEANUP_NOT_CONFIRMED');
   console.log(JSON.stringify({source:probe.source,normalStartupBaselineAccepted:baseline,rendererModelReadbackAccepted:!baseline,launcherSessionAccepted:true,fullEnvironmentAccepted:false}));
 }
 
 try{await main();}catch(error){
-  if(helper?.stdin.writable)helper.stdin.end('stop\n');
+  control?.stop('stop\n');
   const report={schema:'hongai.official-renderer-probe-failure.v1',generatedUtc:new Date().toISOString(),status:'NOT_ACCEPTED',code:symbolic(error.message),readyReceived:ready,rendererReportSaved:Boolean(probe),fullEnvironmentAccepted:false};
   if(evidenceAllowed){await mkdir(output,{recursive:true});await writeFile(join(output,'renderer-probe-failure.json'),JSON.stringify(report,null,2)+'\n');}
   console.error(JSON.stringify(report));process.exitCode=2;
