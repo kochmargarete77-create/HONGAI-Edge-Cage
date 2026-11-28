@@ -17,12 +17,15 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 MAX_RUNTIME = 90
 MAX_PROFILE_BYTES = 256 * 1024 * 1024
 MAX_PROFILE_ENTRIES = 4096
 MAX_PROCESS_OUTPUT = 1024 * 1024
+MAX_STARTUP_CAPTURE = 16 * 1024
+MAX_STARTUP_OBSERVED = 1024 * 1024
 PROJECT = Path(__file__).resolve().parents[1]
 
 
@@ -331,6 +334,109 @@ def process_exit_metadata(returncode):
     return {"observed": True, "exitCode": returncode, "signalNumber": None, "signalName": None}
 
 
+def classify_startup_output(streams):
+    # Fixed observations only. Never export matches, lines, arguments, paths,
+    # URLs, variable names/values, or arbitrary application-provided text.
+    codes = set()
+    for data in streams:
+        text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", data.decode("utf-8", errors="replace"))
+        rejection = r"\b(?:unknown|unrecognized|unrecognised|unsupported|unexpected|invalid)(?:\s+command[- ]line)?\s+(?:options?|arguments?|flags?|switch(?:es)?)\b"
+        explicit_flag = False
+        for name, code in (("user-data-dir", "USER_DATA_DIR_ARGUMENT_REJECTED"),
+                           ("remote-debugging-port", "REMOTE_DEBUGGING_PORT_ARGUMENT_REJECTED"),
+                           ("remote-debugging-address", "REMOTE_DEBUGGING_ADDRESS_ARGUMENT_REJECTED")):
+            if re.search(rejection + r"[^\r\n]{0,160}--?" + name + r"\b", text, re.IGNORECASE):
+                codes.add(code)
+                explicit_flag = True
+        if not explicit_flag and re.search(rejection, text, re.IGNORECASE):
+            codes.add("OTHER_STARTUP_ARGUMENT_EXPLICITLY_REJECTED")
+        patterns = (
+            (r"\bremote[- ]debugging\b[^\r\n]{0,80}\b(?:not allowed|disabled|not supported)\b", "REMOTE_DEBUGGING_EXPLICITLY_DISABLED"),
+            (r"\bLibrary not loaded:|\bdyld(?:\[\d+\])?:[^\r\n]{0,100}\b(?:Symbol not found|missing symbol)\b", "DYNAMIC_LIBRARY_LOAD_FAILURE_REPORTED"),
+            (r"\b(?:HOME|TMPDIR)\b[^\r\n]{0,80}\b(?:not set|is unset|is empty|not defined|is invalid|not a directory)\b", "HOME_OR_TEMP_VARIABLE_FAILURE_REPORTED"),
+            (r"\b(?:NSHomeDirectory[^\r\n]{0,40}failed|failed to (?:get|resolve) (?:the )?user data (?:path|directory))\b", "USER_DATA_PATH_RESOLUTION_FAILURE_REPORTED"),
+            (r"\b(?:cannot|failed to) connect to (?:the )?window\s*server\b|\b(?:no\s+|requires?\s+(?:a\s+)?)GUI session\b", "GUI_SESSION_FAILURE_REPORTED"),
+            (r"\b(?:EACCES|EPERM)\b[^\r\n]{0,80}\b(?:permission denied|operation not permitted)\b", "FILESYSTEM_PERMISSION_FAILURE_REPORTED"),
+            (r"\b(?:failed to initialize|initialization failed for) (?:the )?app sandbox\b", "APP_SANDBOX_INITIALIZATION_FAILURE_REPORTED"),
+            (r"\brunning as root without --no-sandbox\b", "ROOT_CONTEXT_EXPLICITLY_REJECTED"),
+            (r"\b(?:missing|required)[^\r\n]{0,80}\benvironment variable\b|\benvironment variable\b[^\r\n]{0,80}\b(?:not set|is required|is missing)\b", "REQUIRED_ENVIRONMENT_VARIABLE_FAILURE_REPORTED"),
+            (r"\b(?:unknown|unrecognized|unrecognised) command\b", "APPLICATION_COMMAND_EXPLICITLY_REJECTED"),
+        )
+        for pattern, code in patterns:
+            if re.search(pattern, text, re.IGNORECASE):
+                codes.add(code)
+    if not codes:
+        codes.add("NO_KNOWN_STARTUP_PATTERN" if any(streams) else "NO_STARTUP_OUTPUT_OBSERVED")
+    return sorted(codes)
+
+
+class StartupDiagnostics:
+    def __init__(self, process):
+        self.lock = threading.Lock()
+        self.buffers = {"stdout": bytearray(), "stderr": bytearray()}
+        self.counts = {"stdout": 0, "stderr": 0}
+        self.eof = {"stdout": False, "stderr": False}
+        self.limit_reached, self.read_failed = False, False
+        self.streams = {"stdout": process.stdout, "stderr": process.stderr}
+        self.threads = []
+        for name, stream in self.streams.items():
+            worker = threading.Thread(target=self._read, args=(name, stream), daemon=True)
+            self.threads.append(worker)
+            worker.start()
+
+    def _read(self, name, stream):
+        try:
+            while True:
+                data = stream.read1(4096) if hasattr(stream, "read1") else stream.read(4096)
+                if not data:
+                    with self.lock:
+                        self.eof[name] = True
+                    return
+                with self.lock:
+                    self.counts[name] += len(data)
+                    remaining = MAX_STARTUP_CAPTURE - sum(len(value) for value in self.buffers.values())
+                    self.buffers[name].extend(data[:max(0, remaining)])
+                    if sum(self.counts.values()) > MAX_STARTUP_OBSERVED:
+                        self.limit_reached = True
+                        return
+        except Exception:
+            with self.lock:
+                self.read_failed = True
+
+    def check_limit(self):
+        with self.lock:
+            if self.limit_reached:
+                fail("STARTUP_DIAGNOSTIC_OBSERVATION_LIMIT")
+
+    def project_and_clear(self):
+        # Called after owned-process cleanup. A still-open inherited pipe is
+        # recorded incomplete, never waited on indefinitely or exposed raw.
+        for worker in self.threads:
+            worker.join(timeout=0.5)
+        with self.lock:
+            values = tuple(bytes(self.buffers[name]) for name in ("stdout", "stderr"))
+            captured = sum(map(len, values))
+            codes = classify_startup_output(values)
+            if self.limit_reached:
+                codes.append("STARTUP_DIAGNOSTIC_OBSERVATION_LIMIT")
+            if self.read_failed:
+                codes.append("STARTUP_DIAGNOSTIC_PIPE_READ_FAILED")
+            result = {"stdoutBytesObserved": self.counts["stdout"], "stderrBytesObserved": self.counts["stderr"],
+                      "capturedBytes": captured, "captureLimitBytes": MAX_STARTUP_CAPTURE,
+                      "captureTruncated": sum(self.counts.values()) > captured,
+                      "pipesReachedEOF": all(self.eof.values()), "observedLimitReached": self.limit_reached,
+                      "codes": sorted(set(codes)), "rawTextExported": False,
+                      "interpretation": "OUTPUT_PATTERNS_NOT_CONFIRMED_ROOT_CAUSE"}
+            for value in self.buffers.values():
+                value[:] = b"\0" * len(value)
+                value.clear()
+        for name, stream in self.streams.items():
+            index = 0 if name == "stdout" else 1
+            if not self.threads[index].is_alive():
+                stream.close()
+        return result
+
+
 def run_probe(raw_app, raw_session):
     require_disposable_ci(sys.platform, os.environ)
     candidates = default_profile_candidates(Path.home())
@@ -344,12 +450,13 @@ def run_probe(raw_app, raw_session):
                    "HOME": str(session / "home"), "TMPDIR": str(session / "temp") + "/"}
     arguments = (str(executable), "--user-data-dir=" + str(session / "profile"),
                  "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1")
-    process, owned, failure = None, {}, None
+    process, owned, failure, diagnostics = None, {}, None, None
     phase, natural_exit, clean = "STARTING_VERIFIED_EXECUTABLE", process_exit_metadata(None), None
     try:
-        process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, cwd=session, env=environment,
+        process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, cwd=session, env=environment,
                                    start_new_session=True, shell=False)
+        diagnostics = StartupDiagnostics(process)
         phase = "WAITING_FOR_TEMP_PROFILE_ENDPOINT"
         deadline, port = time.monotonic() + MAX_RUNTIME, None
         while time.monotonic() < deadline:
@@ -357,6 +464,7 @@ def run_probe(raw_app, raw_session):
             if returncode is not None:
                 natural_exit = process_exit_metadata(returncode)
                 fail("OFFICIAL_TEST_PROCESS_EXITED")
+            diagnostics.check_limit()
             if not default_profile_absent(candidates):
                 fail("DEFAULT_CLAUDE_PROFILE_CREATED_DURING_TEST")
             rows = snapshot_processes()
@@ -386,6 +494,7 @@ def run_probe(raw_app, raw_session):
                 if returncode is not None:
                     natural_exit = process_exit_metadata(returncode)
                     fail("OFFICIAL_TEST_PROCESS_EXITED")
+                diagnostics.check_limit()
                 if not default_profile_absent(candidates):
                     fail("DEFAULT_CLAUDE_PROFILE_CREATED_DURING_TEST")
                 update_owned(snapshot_processes(), process.pid, app, owned)
@@ -415,7 +524,8 @@ def run_probe(raw_app, raw_session):
                 failure = "TEST_PROCESS_CLEANUP_REQUIRES_REVIEW"
     emit({"type": "error" if failure else "finished", "code": failure or "OWNED_TEST_PROCESSES_STOPPED",
           "phase": phase, "startupMethod": "DIRECT_VERIFIED_EXECUTABLE", "processExit": natural_exit,
-          "cleanupVerified": clean})
+          "cleanupVerified": clean,
+          "startupDiagnostics": diagnostics.project_and_clear() if diagnostics is not None else None})
     return 2 if failure else 0
 
 

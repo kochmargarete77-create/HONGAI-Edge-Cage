@@ -19,6 +19,7 @@ $rootPid = [uint32]0
 $controlStarted = $false
 $ready = $false
 $failureCode = $null
+$existingProcessSummary = $null
 $probeStage = 'CI_GUARD'
 $stageFallbacks = @{
     CI_GUARD='WINDOWS_CI_GUARD_FAILED'; SESSION_VALIDATION='WINDOWS_CI_SESSION_VALIDATION_FAILED'
@@ -142,6 +143,85 @@ function Test-IsolatedArguments([uint32]$Id, [string]$SelectedProfile) {
         if ($arg -ceq '--remote-debugging-port=0') { $hasPort = $true }
     }
     return ($hasProfile -and $hasPort)
+}
+
+function Get-ManifestServiceDeclarations([xml]$SelectedManifest, [string]$InstallRoot) {
+    $images = @{}
+    $unresolved = 0
+    foreach ($extension in @($SelectedManifest.SelectNodes("//*[local-name()='Extension' and @Category='windows.service']"))) {
+        $declaredExecutable = [string]$extension.GetAttribute('Executable')
+        if ([string]::IsNullOrEmpty($declaredExecutable)) {
+            $declaringApplication = $extension.SelectSingleNode("ancestor::*[local-name()='Application'][1]")
+            if ($null -ne $declaringApplication) { $declaredExecutable = [string]$declaringApplication.GetAttribute('Executable') }
+        }
+        if ([string]::IsNullOrEmpty($declaredExecutable) -or [IO.Path]::IsPathRooted($declaredExecutable)) { $unresolved++; continue }
+        try { $declaredPath = [IO.Path]::GetFullPath((Join-Path $InstallRoot $declaredExecutable)) } catch { $unresolved++; continue }
+        if (-not $declaredPath.StartsWith($InstallRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { $unresolved++; continue }
+        $serviceNames = @($extension.SelectNodes(".//*[local-name()='Service']") | ForEach-Object { [string]$_.GetAttribute('Name') } | Where-Object { -not [string]::IsNullOrEmpty($_) })
+        $images[$declaredPath.ToLowerInvariant()] = $serviceNames
+    }
+    return @{ images=$images; unresolved=$unresolved }
+}
+
+function Get-ExistingProcessSummary([object[]]$MatchingFacts, [xml]$SelectedManifest, [string]$InteractiveImage) {
+    $declarations = Get-ManifestServiceDeclarations $SelectedManifest $packageRoot
+    $runningServices = @()
+    $serviceQueryAccepted = $true
+    if ($MatchingFacts.Count -gt 0) {
+        try { $runningServices = @(Get-CimInstance Win32_Service | Where-Object { [uint32]$_.ProcessId -ne 0 -and $_.State -eq 'Running' }) }
+        catch { $serviceQueryAccepted=$false }
+    }
+    $groups = @{}
+    foreach ($fact in $MatchingFacts) {
+        $basename = [IO.Path]::GetFileName($fact.Image).ToLowerInvariant()
+        if ($basename -cnotmatch '^[a-z0-9][a-z0-9._-]{0,95}$') { $basename='unrecognized-executable' }
+        $declared = $declarations.images.ContainsKey($fact.Image.ToLowerInvariant())
+        $registeredService = $false
+        if ($declared) {
+            foreach ($service in $runningServices) {
+                if ([uint32]$service.ProcessId -eq $fact.Pid -and $declarations.images[$fact.Image.ToLowerInvariant()] -icontains [string]$service.Name) { $registeredService=$true; break }
+            }
+        }
+        $interactive = [string]::Equals($fact.Image, $InteractiveImage, [StringComparison]::OrdinalIgnoreCase)
+        $verifiedSignature = $false
+        try {
+            $sig = Get-OfficialSignature $fact.Image
+            if ($sig.Status -eq 'Valid' -and $null -ne $sig.SignerCertificate) {
+                $signer = $sig.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+                $verifiedSignature = $signer -cin @('Anthropic, PBC', 'Anthropic PBC')
+            }
+        } catch { }
+        $classification = 'OTHER_SAME_PACKAGE_EXECUTABLE'
+        if ($interactive) { $classification='INTERACTIVE_ENTRY_EXECUTABLE' }
+        elseif ($declared -and $registeredService) { $classification='DECLARED_RUNNING_SERVICE_EXECUTABLE' }
+        elseif ($declared) { $classification='DECLARED_SERVICE_EXECUTABLE' }
+        $key = $basename + '|' + $classification + '|' + $verifiedSignature
+        if (-not $groups.ContainsKey($key)) { $groups[$key]=@{basename=$basename;count=0;classification=$classification;manifestServiceDeclared=$declared;windowsServicePidMatched=$registeredService;interactiveEntryExecutable=$interactive;signatureVerified=$verifiedSignature} }
+        $groups[$key].count++
+    }
+    return @{
+        schema='hongai.windows-existing-process-classification.v1';stage='EXISTING_PROCESS_CHECK'
+        matchingProcessCount=$MatchingFacts.Count;manifestServiceExecutableCount=$declarations.images.Count
+        unresolvedServiceDeclarationCount=$declarations.unresolved;serviceRegistrationQueryAccepted=$serviceQueryAccepted;processes=@($groups.Values | Sort-Object { $_.basename }, { $_.classification })
+        probeLaunched=$false;existingProcessesTouched=$false;evidenceSaved=$false
+    }
+}
+
+function Save-ExistingProcessSummary([hashtable]$Summary) {
+    # This fixed evidence artifact contains only counts, bounded basenames and
+    # booleans. It never serializes raw paths, PIDs, services names or arguments.
+    if ([string]::IsNullOrEmpty($env:HONGAI_RENDERER_EVIDENCE)) { return }
+    try {
+        $evidenceRoot=[IO.Path]::GetFullPath($env:HONGAI_RENDERER_EVIDENCE)
+        $expectedRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'dist'))
+        if (-not [string]::Equals($evidenceRoot,$expectedRoot,[StringComparison]::OrdinalIgnoreCase)) { return }
+        Assert-PlainDirectory $evidenceRoot
+        $output=Join-Path $evidenceRoot 'windows-process-preflight.json'
+        $Summary.evidenceSaved=$true
+        $bytes=(New-Object Text.UTF8Encoding($false)).GetBytes(($Summary|ConvertTo-Json -Depth 8)+[Environment]::NewLine)
+        $stream=[IO.File]::Open($output,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.Write($bytes,0,$bytes.Length);$stream.Flush() } finally { $stream.Dispose() }
+    } catch { $Summary.evidenceSaved=$false }
 }
 
 try {
@@ -286,14 +366,18 @@ namespace HongaiRendererCi {
     # Abort if a genuine process already belongs to this package. An existing
     # singleton must never be captured or killed by a probe.
     Set-ProbeStage 'EXISTING_PROCESS_CHECK'
+    $matchingExisting = @()
     foreach ($p in @(Get-CimInstance Win32_Process)) {
         try {
             $fact = [HongaiRendererCi.Native]::Read([uint32]$p.ProcessId)
-            if ($fact.Package -ceq $packageName) { Reject 'EXISTING_OFFICIAL_PROCESS_NO_PROBE' }
-        } catch {
-            if ($_.Exception.Message -eq 'EXISTING_OFFICIAL_PROCESS_NO_PROBE') { throw }
-        }
+            if ($fact.Package -ceq $packageName) { $matchingExisting += $fact }
+        } catch { }
     }
+    $existingProcessSummary = Get-ExistingProcessSummary $matchingExisting $manifest $exe
+    Save-ExistingProcessSummary $existingProcessSummary
+    # Diagnostics do not grant permission to ignore any existing process.
+    # Manifest-declared services remain untouched and outside the owned set.
+    if ($matchingExisting.Count -gt 0) { Reject 'EXISTING_OFFICIAL_PROCESS_NO_PROBE' }
     Set-ProbeStage 'CONTROL_SETUP'
     [HongaiRendererCi.Native]::BeginControl()
     $controlStarted = $true
@@ -354,7 +438,9 @@ namespace HongaiRendererCi {
     }
 } catch {
     $failureCode = Get-ProbeFailureCode $_
-    Write-Probe @{type='error';stage=$probeStage;code=$failureCode}
+    $errorEvent=@{type='error';stage=$probeStage;code=$failureCode}
+    if ($null -ne $existingProcessSummary) { $errorEvent.existingProcessSummary=$existingProcessSummary }
+    Write-Probe $errorEvent
 } finally {
     Set-ProbeStage 'CLEANUP'
     $terminated = 0

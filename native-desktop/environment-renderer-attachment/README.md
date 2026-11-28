@@ -15,7 +15,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 native-renderer-attachment/mac_ci_probe.py \
 
 必须同时满足 `sys.platform=darwin`、`GITHUB_ACTIONS=true`、`RUNNER_OS=macOS`、`RUNNER_ENVIRONMENT=github-hosted`。新的 session 父目录必须已存在且在真实解析的 RUNNER_TEMP 内，session 本身必须不存在。缺任何条件拒绝，不在本地启动应用。调用前拒绝已有 Claude/Helper 进程和已知默认 Claude、Claude-Data、官方 container 资料目录；只检查存在性，不读取里面内容。
 
-先验官方 bundle/Team 签名，然后直接启动原签名主可执行文件的新进程组。请求 `--user-data-dir=<session/profile>`、`--remote-debugging-port=0` 和 `--remote-debugging-address=127.0.0.1`，子进程 HOME/TMPDIR 指向自建 session。原始 stdout/stderr 丢弃，不保存官方应用日志。不会导航、读取页面、读取 cookies/tokens、修改 Wi-Fi/TUN/DNS/系统代理或重启。
+先验官方 bundle/Team 签名，然后直接启动原签名主可执行文件的新进程组。请求 `--user-data-dir=<session/profile>`、`--remote-debugging-port=0` 和 `--remote-debugging-address=127.0.0.1`，子进程 HOME/TMPDIR 指向自建 session。本轮未认证启动 stdout/stderr 合计最多保留16 KiB且仅在内存中用于固定模式分类，绝不保存或导出原文。不会导航、读取页面、读取 cookies/tokens、修改 Wi-Fi/TUN/DNS/系统代理或重启。
 
 stdout 是 JSON Lines，仅有以下记录：
 
@@ -29,6 +29,8 @@ stdout 是 JSON Lines，仅有以下记录：
 ## 证据范围
 
 终态额外包含固定阶段 `phase`、`startupMethod=DIRECT_VERIFIED_EXECUTABLE`、`cleanupVerified` 和 `processExit`（observed / exitCode / signalNumber / signalName）。只记录清理前观察到的自然退出；例如负返回值 -5 表示 Darwin SIGTRAP，不记成普通 exit 1。由 helper 发出的 TERM/KILL 不冒充原始崩溃；未观察到自然退出时各值保持 null。仍不保存 stderr、崩溃正文、profile 或 URL。
+
+终态 `startupDiagnostics` 仅包含 stdout/stderr 已观察字节数、合计捕获字节数、16 KiB上限、是否截断/到EOF，以及固定分类 `codes`。明确的 unknown/unrecognized option + 指定flag、dyld Library not loaded、HOME/TMPDIR明确失败、GUI/权限错误才产生对应分类；普通 exit 1 或无匹配文本均不猜成“不支持flag”。分类只是输出线索，**不是已确认根因**。不输出原行、匹配文本、变量值、路径、URL或token。观察超过1 MiB则停止本轮并清理，避免无上限日志排空；此时字节数仅为观察到的前缀，不冒充全部输出。投影后清空捕获缓冲，不写任何原始日志文件。
 
 - 端口必须来自本轮新 profile 中独有、普通文件类型的 `DevToolsActivePort`；解析仅取端口，不输出文件里的调试 URL。lsof 必须显示该端口全部为本轮已记录身份的 IPv4 loopback 监听。
 - `profileIsolationVerified` 的范围是**临时 Chromium profile 标记 + 已知默认候选前后未出现**。这不证明应用没有其他自定义存储位置，也不证明 Keychain/所有 renderer/helper/原生硬件读取已被隔离或替换。默认候选本轮出现即失败，不回退到它们，不清理它们。

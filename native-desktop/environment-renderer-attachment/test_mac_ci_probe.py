@@ -152,6 +152,54 @@ class MacProbeTests(unittest.TestCase):
         self.assertIsNone(value["signalNumber"])
         self.error("PROCESS_EXIT_METADATA_INVALID", lambda: subject.process_exit_metadata("signal text"))
 
+    def test_exact_argument_rejections_are_classified_without_raw_values(self):
+        cases = ((b"error: unknown option '--user-data-dir=/SYNTHETIC/private'", "USER_DATA_DIR_ARGUMENT_REJECTED"),
+                 (b"error: unrecognized arguments: --remote-debugging-port=0", "REMOTE_DEBUGGING_PORT_ARGUMENT_REJECTED"),
+                 (b"invalid switch '--remote-debugging-address=127.0.0.1'", "REMOTE_DEBUGGING_ADDRESS_ARGUMENT_REJECTED"))
+        for text, expected in cases:
+            self.assertIn(expected, subject.classify_startup_output((text, b"")))
+
+    def test_unknown_output_is_not_guessed_as_unsupported(self):
+        self.assertEqual(subject.classify_startup_output((b"HOME=/SYNTHETIC/private remote-debugging-port requested", b"")), ["NO_KNOWN_STARTUP_PATTERN"])
+        self.assertEqual(subject.classify_startup_output((b"", b"")), ["NO_STARTUP_OUTPUT_OBSERVED"])
+
+    def test_missing_library_and_explicit_context_patterns_are_distinct(self):
+        self.assertIn("DYNAMIC_LIBRARY_LOAD_FAILURE_REPORTED", subject.classify_startup_output((b"dyld[123]: Library not loaded: /SYNTHETIC/framework",)))
+        self.assertIn("HOME_OR_TEMP_VARIABLE_FAILURE_REPORTED", subject.classify_startup_output((b"HOME is not set",)))
+        self.assertIn("GUI_SESSION_FAILURE_REPORTED", subject.classify_startup_output((b"No GUI session available",)))
+        self.assertIn("FILESYSTEM_PERMISSION_FAILURE_REPORTED", subject.classify_startup_output((b"EACCES: permission denied, open /SYNTHETIC",)))
+
+    def test_output_projection_never_exports_raw_paths_urls_or_tokens(self):
+        process = mock.Mock(stdout=io.BytesIO(b"error: unknown option --user-data-dir=/SYNTHETIC/private\n"),
+                            stderr=io.BytesIO(b"https://example.test/?token=SYNTHETIC_TOKEN\n"))
+        capture = subject.StartupDiagnostics(process)
+        report = capture.project_and_clear()
+        text = json.dumps(report)
+        self.assertIn("USER_DATA_DIR_ARGUMENT_REJECTED", report["codes"])
+        for forbidden in ("/SYNTHETIC/private", "https://", "SYNTHETIC_TOKEN", "example.test"):
+            self.assertNotIn(forbidden, text)
+        self.assertFalse(report["rawTextExported"])
+        self.assertTrue(report["pipesReachedEOF"])
+        self.assertTrue(all(len(value) == 0 for value in capture.buffers.values()))
+
+    def test_combined_capture_is_limited_to_sixteen_kib(self):
+        process = mock.Mock(stdout=io.BytesIO(b"x" * 12000), stderr=io.BytesIO(b"y" * 12000))
+        report = subject.StartupDiagnostics(process).project_and_clear()
+        self.assertEqual(report["capturedBytes"], subject.MAX_STARTUP_CAPTURE)
+        self.assertEqual(report["stdoutBytesObserved"] + report["stderrBytesObserved"], 24000)
+        self.assertTrue(report["captureTruncated"])
+        self.assertFalse(report["observedLimitReached"])
+
+    def test_observation_budget_is_not_an_unbounded_log_drain(self):
+        process = mock.Mock(stdout=io.BytesIO(b"x" * (subject.MAX_STARTUP_OBSERVED + 4096)), stderr=io.BytesIO(b""))
+        capture = subject.StartupDiagnostics(process)
+        for worker in capture.threads:
+            worker.join(timeout=1)
+        self.error("STARTUP_DIAGNOSTIC_OBSERVATION_LIMIT", capture.check_limit)
+        report = capture.project_and_clear()
+        self.assertTrue(report["observedLimitReached"])
+        self.assertLessEqual(report["capturedBytes"], subject.MAX_STARTUP_CAPTURE)
+
 
 if __name__ == "__main__":
     unittest.main()

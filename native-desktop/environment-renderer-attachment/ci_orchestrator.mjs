@@ -58,7 +58,10 @@ async function main(){
   const lastError=events.findLast(x=>x.type==='error');
   const observed=lastError?.processExit;
   const officialProcessExit=observed&&typeof observed.observed==='boolean'?{observed:observed.observed,exitCode:Number.isInteger(observed.exitCode)&&observed.exitCode>=-128&&observed.exitCode<=255?observed.exitCode:null,signalNumber:Number.isInteger(observed.signalNumber)&&observed.signalNumber>=0&&observed.signalNumber<=128?observed.signalNumber:null,signalName:typeof observed.signalName==='string'&&/^SIG[A-Z0-9]{1,20}$/.test(observed.signalName)?observed.signalName:null}:null;
-  await writeFile(join(output,'launcher-outcome.json'),JSON.stringify({cleanupAccepted,exitCode:cleanup?.code??null,signal:cleanup?.signal??null,readyReceived:ready,lastErrorCode:lastError?symbolic(lastError.code):null,phase:lastError?.phase?symbolic(lastError.phase):lastError?.stage?symbolic(lastError.stage):null,startupMethod:lastError?.startupMethod?symbolic(lastError.startupMethod):null,officialProcessExit},null,2)+'\n');
+  const sd=lastError?.startupDiagnostics;
+  const startupDiagnostics=sd?Object.fromEntries(['stdoutBytesObserved','stderrBytesObserved','capturedBytes','captureLimitBytes','captureTruncated','pipesReachedEOF','observedLimitReached','rawTextExported'].filter(k=>typeof sd[k]==='boolean'||Number.isInteger(sd[k])&&sd[k]>=0&&sd[k]<=2097152).map(k=>[k,sd[k]])):null;
+  if(startupDiagnostics)startupDiagnostics.codes=Array.isArray(sd.codes)?sd.codes.filter(x=>typeof x==='string'&&/^[A-Z0-9_]{1,100}$/.test(x)).slice(0,12):[];
+  await writeFile(join(output,'launcher-outcome.json'),JSON.stringify({cleanupAccepted,exitCode:cleanup?.code??null,signal:cleanup?.signal??null,readyReceived:ready,lastErrorCode:lastError?symbolic(lastError.code):null,phase:lastError?.phase?symbolic(lastError.phase):lastError?.stage?symbolic(lastError.stage):null,startupMethod:lastError?.startupMethod?symbolic(lastError.startupMethod):null,officialProcessExit,startupDiagnostics},null,2)+'\n');
   if(failure)throw failure;
   if(!cleanupAccepted)throw Error(lastError?symbolic(lastError.code):'OWNED_CI_CLEANUP_NOT_CONFIRMED');
   console.log(JSON.stringify({source:probe.source,rendererModelReadbackAccepted:true,launcherSessionAccepted:true,fullEnvironmentAccepted:false}));
