@@ -1,0 +1,63 @@
+name: Native managed deployment capacity core
+on:
+  push:
+    branches: [native-desktop-development]
+    paths: ['native-desktop/native-capacity/**', '.github/workflows/environment-capacity.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-capacity:
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025, macos-15, macos-15-intel, macos-26, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: native-desktop/native-capacity
+    env:
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Windows native filesystem and transaction checks
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:GOCACHE=Join-Path $env:RUNNER_TEMP 'hongai-capacity-gocache'
+          $env:GOMODCACHE=Join-Path $env:RUNNER_TEMP 'hongai-capacity-modcache'
+          $env:GOTMPDIR=Join-Path $env:RUNNER_TEMP 'hongai-capacity-buildtmp'
+          $env:TEMP=Join-Path $env:RUNNER_TEMP 'hongai-capacity-tmp'
+          $env:TMP=$env:TEMP
+          $env:HONGAI_TEST_ROOT=Join-Path (Get-Location) '.fixtures'
+          New-Item -ItemType Directory -Path $env:GOCACHE,$env:GOMODCACHE,$env:GOTMPDIR,$env:TEMP,$env:HONGAI_TEST_ROOT,dist -Force|Out-Null
+          go test -buildvcs=false -v -count=1 ./... 2>&1 | Tee-Object -FilePath dist/native-capacity-tests.txt
+          if($LASTEXITCODE){throw 'NATIVE_CAPACITY_TESTS_FAILED'}
+          @{schema='hongai.capacity-core-native-ci.v1';sourceCommit=$env:GITHUB_SHA;runner=$env:RUNNER_OS;architecture=$env:RUNNER_ARCH;scope='REAL_NATIVE_FILESYSTEM_WITH_CONTROLLED_SYNTHETIC_RESOURCES';nativeTestsPassed=$true;officialClientLaunched=$false;hostNetworkModified=$false;fullDeploymentMeasured=$false;installedWritersIntegrated=$false;osHardQuotaEnforced=$false;fullEnvironmentAccepted=$false}|ConvertTo-Json|Out-File dist/component-proof.json -Encoding utf8
+      - name: macOS native filesystem and transaction checks
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GOCACHE="$RUNNER_TEMP/hongai-capacity-gocache" GOMODCACHE="$RUNNER_TEMP/hongai-capacity-modcache"
+          export GOTMPDIR="$RUNNER_TEMP/hongai-capacity-buildtmp" TMPDIR="$RUNNER_TEMP/hongai-capacity-tmp/"
+          export HONGAI_TEST_ROOT="$(pwd -P)/.fixtures"
+          mkdir -p "$GOCACHE" "$GOMODCACHE" "$GOTMPDIR" "$TMPDIR" "$HONGAI_TEST_ROOT" dist
+          go test -buildvcs=false -v -count=1 ./... 2>&1 | tee dist/native-capacity-tests.txt
+          python3 -c 'import json,os; print(json.dumps(dict(schema="hongai.capacity-core-native-ci.v1",sourceCommit=os.environ["GITHUB_SHA"],runner=os.environ["RUNNER_OS"],architecture=os.environ["RUNNER_ARCH"],scope="REAL_NATIVE_FILESYSTEM_WITH_CONTROLLED_SYNTHETIC_RESOURCES",nativeTestsPassed=True,officialClientLaunched=False,hostNetworkModified=False,fullDeploymentMeasured=False,installedWritersIntegrated=False,osHardQuotaEnforced=False,fullEnvironmentAccepted=False)))' >dist/component-proof.json
+      - name: Upload bounded module verification
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-capacity-${{ matrix.runner }}
+          path: |
+            native-desktop/native-capacity/dist/*.json
+            native-desktop/native-capacity/dist/*tests.txt
