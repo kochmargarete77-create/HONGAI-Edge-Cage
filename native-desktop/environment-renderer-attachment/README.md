@@ -1,5 +1,7 @@
 # HONG AI · 官方 Electron Renderer 公共接入探针
 
+签名核验器仅从项目内两个明确布局加载：本地 `native-capability-audit/audit_macos_app.py` 或发布仓库 `environment-capabilities/audit_macos_app.py`。不搜索用户目录、不接受环境变量指定的替代验证器；缺少模块时返回固定失败，不降级跳过验签。
+
 本目录的 `mac_ci_probe.py` 仅负责**一次性 GitHub-hosted Mac CI**里的官方签名应用启动、临时调试端口核验和精确测试进程清理。它不执行 CDP、脚本注入、身份改写、页面读取或账号操作，不是客户安装器，禁止在本机或客户账户运行。
 
 Electron [公开支持 remote-debugging-port](https://www.electronjs.org/docs/latest/api/command-line-switches/)，但也明确不支持的开关可被忽略，应用可以自行移除开关。本工具不假定官方 Claude 保留这些能力。`remote-debugging-address` 只是请求参数；必须另用 lsof 验证实际监听是自有的 `127.0.0.1`，才输出 ready。不可用即明确失败，不调整应用签名、安全设置或换用其他方式强行打开调试。

@@ -5,7 +5,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/url"
@@ -30,22 +29,9 @@ func windowsEnvironmentCommand(ctx context.Context, script string, values map[st
 	return c
 }
 func discoverOfficialClient(ctx context.Context) (OfficialClient, string, error) {
-	var r struct {
-		Installed    bool   `json:"installed"`
-		Verified     bool   `json:"verified"`
-		Version      string `json:"version"`
-		Architecture string `json:"architecture"`
-		ID           string `json:"id"`
-		Path         string `json:"path"`
-		TimeZone     string `json:"timeZone"`
-	}
-	script := `$p=Get-AppxPackage -Name Claude|Where-Object {$_.PackageFamilyName -eq 'Claude_pzs8sxrjxfjjc'}|Sort-Object Version -Descending|Select-Object -First 1;$tz=(Get-TimeZone).Id;if(!$p){@{installed=$false;timeZone=$tz}|ConvertTo-Json -Compress;exit 0};$m=Get-AppxPackageManifest -Package $p.PackageFullName;$a=@($m.Package.Applications.Application)|Where-Object {$_.Id -eq 'Claude' -or [IO.Path]::GetFileName([string]$_.Executable) -ieq 'Claude.exe'}|Sort-Object @{Expression={if($_.Id -eq 'Claude'){0}else{1}}}|Select-Object -First 1;if(!$a -or [string]$a.Id -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'){throw 'Unexpected application identity'};$root=[IO.Path]::GetFullPath($p.InstallLocation).TrimEnd('');$exe=[IO.Path]::GetFullPath((Join-Path $root $a.Executable));if(-not $exe.StartsWith($root+'',[StringComparison]::OrdinalIgnoreCase)){throw 'Application path outside package'};$s=Get-AuthenticodeSignature -LiteralPath $exe;$verified=$false;if($s.Status -eq 'Valid' -and $s.SignerCertificate){$n=$s.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false);$verified=$n -cin @('Anthropic, PBC','Anthropic PBC')};@{installed=$true;verified=$verified;version=[string]$p.Version;architecture=[string]$p.Architecture;id=$p.PackageFamilyName+'!'+$a.Id;path=$exe;timeZone=$tz}|ConvertTo-Json -Compress`
-	out, e := windowsEnvironmentCommand(ctx, script, nil).Output()
+	r, e := readWindowsOfficialInventory(ctx)
 	if e != nil {
-		return OfficialClient{}, "", errors.New("WINDOWS_OFFICIAL_CLIENT_INVENTORY_FAILED")
-	}
-	if e = json.Unmarshal(out, &r); e != nil {
-		return OfficialClient{}, "", errors.New("WINDOWS_INVENTORY_RESPONSE_INVALID")
+		return OfficialClient{}, "", e
 	}
 	profile, exists, selection := windowsClaudeProfileCandidate(os.Getenv("LOCALAPPDATA"), os.Getenv("APPDATA"))
 	client := OfficialClient{Installed: r.Installed, Verified: r.Verified, Kind: "REGISTERED_MSIX_OR_NOT_INSTALLED", Version: r.Version, Architecture: r.Architecture, ApplicationID: r.ID, Path: r.Path, ProfilePath: profile, ProfileExists: exists, ProfileSelection: selection}
@@ -57,14 +43,8 @@ func discoverOfficialClient(ctx context.Context) (OfficialClient, string, error)
 	return client, tz, nil
 }
 func launchOfficialClient(ctx context.Context, c OfficialClient) error {
-	if !c.Installed || !c.Verified || !regexp.MustCompile(`^Claude_pzs8sxrjxfjjc![A-Za-z0-9][A-Za-z0-9._-]{0,63}$`).MatchString(c.ApplicationID) {
-		return errors.New("VERIFIED_REGISTERED_OFFICIAL_CLIENT_REQUIRED")
-	}
-	script := `Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('shell:AppsFolder\'+$env:HONGAI_OFFICIAL_APP_ID)`
-	if e := windowsEnvironmentCommand(ctx, script, map[string]string{"HONGAI_OFFICIAL_APP_ID": c.ApplicationID}).Run(); e != nil {
-		return errors.New("OFFICIAL_APPMODEL_ACTIVATION_FAILED")
-	}
-	return nil
+	_, err := launchWindowsOfficialClientReadback(ctx, c)
+	return err
 }
 func openEnvironmentBrowser(address string) error {
 	if !validEnvironmentBrowserAddress(address) {

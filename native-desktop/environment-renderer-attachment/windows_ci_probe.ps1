@@ -16,9 +16,59 @@ $owned = @{}
 $packageName = $null
 $packageRoot = $null
 $rootPid = [uint32]0
-$control = $null
+$controlStarted = $false
 $ready = $false
 $failureCode = $null
+$probeStage = 'CI_GUARD'
+$stageFallbacks = @{
+    CI_GUARD='WINDOWS_CI_GUARD_FAILED'; SESSION_VALIDATION='WINDOWS_CI_SESSION_VALIDATION_FAILED'
+    PROFILE_PRECHECK='WINDOWS_CI_PROFILE_PRECHECK_FAILED'; PACKAGE_DISCOVERY='WINDOWS_CI_PACKAGE_DISCOVERY_FAILED'
+    PACKAGE_MANIFEST='WINDOWS_CI_PACKAGE_MANIFEST_FAILED'; PACKAGE_SIGNATURE='WINDOWS_CI_PACKAGE_SIGNATURE_FAILED'
+    NATIVE_BRIDGE_COMPILE='WINDOWS_CI_NATIVE_BRIDGE_COMPILE_FAILED'; EXISTING_PROCESS_CHECK='WINDOWS_CI_EXISTING_PROCESS_CHECK_FAILED'
+    CONTROL_SETUP='WINDOWS_CI_CONTROL_SETUP_FAILED'; PROFILE_CREATE='WINDOWS_CI_PROFILE_CREATE_FAILED'
+    APPMODEL_ACTIVATION='WINDOWS_CI_APPMODEL_ACTIVATION_FAILED'; ACTIVATED_PROCESS_VERIFY='WINDOWS_CI_ACTIVATED_PROCESS_VERIFY_FAILED'
+    DEBUG_PORT_WAIT='WINDOWS_CI_DEBUG_PORT_WAIT_FAILED'; DEBUG_PORT_READ='WINDOWS_CI_DEBUG_PORT_READ_FAILED'
+    DEBUG_LISTENER_VERIFY='WINDOWS_CI_DEBUG_LISTENER_VERIFY_FAILED'; ISOLATED_ARGUMENT_VERIFY='WINDOWS_CI_ISOLATED_ARGUMENT_VERIFY_FAILED'
+    READY='WINDOWS_CI_READY_EMIT_FAILED'; CONTROL_WAIT='WINDOWS_CI_CONTROL_WAIT_FAILED'; CLEANUP='WINDOWS_CI_CLEANUP_FAILED'
+}
+# Only these fixed source-defined symbols may leave the process. In particular,
+# never export MethodInvocationException.Message: it can embed paths/arguments.
+$knownFailureCodes = @(
+    'WINDOWS_RENDERER_PROBE_TIMEOUT','WINDOWS_RENDERER_PROBE_CONTROL_STOPPED','WINDOWS_RENDERER_PROBE_UNKNOWN_CONTROL','WINDOWS_RENDERER_PROBE_CONTROL_READ_FAILED',
+    'SESSION_DIRECTORY_NOT_PLAIN','OFFICIAL_PROCESS_IDENTITY_MISMATCH','OFFICIAL_PROCESS_SIGNATURE_INVALID','OFFICIAL_PROCESS_PUBLISHER_INVALID',
+    'CI_ONLY_GITHUB_HOSTED_WINDOWS_REQUIRED','ABSOLUTE_CI_SESSION_DIRECTORY_REQUIRED','SESSION_MUST_BE_BENEATH_RUNNER_TEMP','SESSION_ANCESTRY_INVALID',
+    'CI_PROFILE_MUST_NOT_EXIST','DEFAULT_PROFILE_PRESENT_NO_PROBE','OFFICIAL_REGISTERED_PACKAGE_REQUIRED','OFFICIAL_APPLICATION_ID_REQUIRED',
+    'OFFICIAL_IMAGE_OUTSIDE_PACKAGE','OFFICIAL_SIGNATURE_REQUIRED','OFFICIAL_PUBLISHER_REQUIRED','EXISTING_OFFICIAL_PROCESS_NO_PROBE',
+    'ACTIVATION_RETURNED_EXISTING_PROCESS','DEFAULT_PROFILE_CREATED_FLAGS_NOT_HONORED','DEBUG_PORT_FILE_INVALID','DEBUG_LISTENER_NOT_LOOPBACK',
+    'DEBUG_LISTENER_NOT_OWNED_BY_THIS_RUN','DEBUG_LISTENER_PID_REUSED','DEBUG_LISTENER_MULTIPLE_OWNERS','OFFICIAL_PROCESS_DID_NOT_RETAIN_ISOLATED_FLAGS',
+    'OFFICIAL_DEBUG_FLAGS_OR_PROFILE_NOT_AVAILABLE','APPMODEL_COM_INITIALIZATION_FAILED','APPMODEL_MANAGER_UNAVAILABLE','APPMODEL_ACTIVATION_FAILED',
+    'PROCESS_NOT_RUNNING','PROCESS_IMAGE_UNAVAILABLE','PROCESS_PACKAGE_UNAVAILABLE','PROCESS_TIME_UNAVAILABLE','PROCESS_HANDLE_UNAVAILABLE','COMMAND_LINE_UNAVAILABLE'
+)
+
+function Set-ProbeStage([string]$Value) {
+    if (-not $stageFallbacks.ContainsKey($Value)) { throw [InvalidOperationException]::new('INVALID_INTERNAL_STAGE') }
+    $script:probeStage = $Value
+}
+
+function Get-ProbeFailureCode([Management.Automation.ErrorRecord]$Record) {
+    $cause = $Record.Exception
+    for ($depth=0; $depth -lt 10 -and $null -ne $cause; $depth++) {
+        if ($knownFailureCodes -ccontains [string]$cause.Message) { return [string]$cause.Message }
+        $cause = $cause.InnerException
+    }
+    # An unrecognized external error gets only the current fixed stage's code.
+    # No exception text, FullyQualifiedErrorId, path, command line or URI leaks.
+    if ($stageFallbacks.ContainsKey($probeStage)) { return [string]$stageFallbacks[$probeStage] }
+    return 'WINDOWS_RENDERER_PROBE_REJECTED'
+}
+
+function Get-ProbeControlState {
+    if (-not $controlStarted) { return 0 }
+    $state = [HongaiRendererCi.Native]::ControlState()
+    if ($state -eq 2) { Reject 'WINDOWS_RENDERER_PROBE_UNKNOWN_CONTROL' }
+    if ($state -eq 3) { Reject 'WINDOWS_RENDERER_PROBE_CONTROL_READ_FAILED' }
+    return $state
+}
 
 function Write-Probe([hashtable]$Value) {
     [Console]::Out.WriteLine(($Value | ConvertTo-Json -Depth 8 -Compress))
@@ -29,7 +79,7 @@ function Reject([string]$Code) { throw [InvalidOperationException]::new($Code) }
 
 function Assert-NotStopped {
     if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) { Reject 'WINDOWS_RENDERER_PROBE_TIMEOUT' }
-    if ($null -ne $control -and $control.IsCompleted) { Reject 'WINDOWS_RENDERER_PROBE_CONTROL_STOPPED' }
+    if ((Get-ProbeControlState) -eq 1) { Reject 'WINDOWS_RENDERER_PROBE_CONTROL_STOPPED' }
 }
 
 function Assert-PlainDirectory([string]$Path) {
@@ -88,6 +138,7 @@ function Test-IsolatedArguments([uint32]$Id, [string]$SelectedProfile) {
 try {
     # A customer must never reach Add-Type/activation by invoking this helper.
     if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or [string]::IsNullOrEmpty($env:RUNNER_TEMP)) { Reject 'CI_ONLY_GITHUB_HOSTED_WINDOWS_REQUIRED' }
+    Set-ProbeStage 'SESSION_VALIDATION'
     if (-not [IO.Path]::IsPathRooted($SessionDirectory)) { Reject 'ABSOLUTE_CI_SESSION_DIRECTORY_REQUIRED' }
     $runnerRoot = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd([IO.Path]::DirectorySeparatorChar)
     $session = [IO.Path]::GetFullPath($SessionDirectory).TrimEnd([IO.Path]::DirectorySeparatorChar)
@@ -104,6 +155,7 @@ try {
     $probeProfile = Join-Path $session 'official-renderer-profile'
     if (Test-Path -LiteralPath $probeProfile) { Reject 'CI_PROFILE_MUST_NOT_EXIST' }
 
+    Set-ProbeStage 'PROFILE_PRECHECK'
     $family = 'Claude_pzs8sxrjxfjjc'
     $defaults = @(
         (Join-Path $env:LOCALAPPDATA ('Claude-Data\' + $family)),
@@ -111,24 +163,29 @@ try {
         (Join-Path $env:APPDATA 'Claude')
     )
     foreach ($candidate in $defaults) { if (Test-Path -LiteralPath $candidate) { Reject 'DEFAULT_PROFILE_PRESENT_NO_PROBE' } }
+    Set-ProbeStage 'PACKAGE_DISCOVERY'
     $pkg = Get-AppxPackage -Name Claude | Where-Object { $_.PackageFamilyName -ceq $family } | Sort-Object Version -Descending | Select-Object -First 1
     if ($null -eq $pkg) { Reject 'OFFICIAL_REGISTERED_PACKAGE_REQUIRED' }
     $packageName = [string]$pkg.PackageFullName
     $packageRoot = [IO.Path]::GetFullPath([string]$pkg.InstallLocation).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    Set-ProbeStage 'PACKAGE_MANIFEST'
     $manifest = Get-AppxPackageManifest -Package $packageName
     $app = @($manifest.Package.Applications.Application) | Where-Object { $_.Id -ceq 'Claude' } | Select-Object -First 1
     if ($null -eq $app) { Reject 'OFFICIAL_APPLICATION_ID_REQUIRED' }
     $exe = [IO.Path]::GetFullPath((Join-Path $packageRoot ([string]$app.Executable)))
     if (-not $exe.StartsWith($packageRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { Reject 'OFFICIAL_IMAGE_OUTSIDE_PACKAGE' }
+    Set-ProbeStage 'PACKAGE_SIGNATURE'
     $signature = Get-AuthenticodeSignature -LiteralPath $exe
     if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate) { Reject 'OFFICIAL_SIGNATURE_REQUIRED' }
     $publisher = $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
     if ($publisher -cnotin @('Anthropic, PBC', 'Anthropic PBC')) { Reject 'OFFICIAL_PUBLISHER_REQUIRED' }
 
+    Set-ProbeStage 'NATIVE_BRIDGE_COMPILE'
     Add-Type -TypeDefinition @'
 using System;
 using System.Text;
 using System.Runtime.InteropServices;
+using System.Threading;
 namespace HongaiRendererCi {
   public sealed class Fact {
     public uint Pid; public string Image; public string Package;
@@ -141,6 +198,17 @@ namespace HongaiRendererCi {
     [PreserveSig] int ActivateForProtocol(IntPtr id, IntPtr items, out uint pid);
   }
   public static class Native {
+    static volatile int controlState;
+    public static void BeginControl() {
+      // .NET Framework Console.In.ReadLineAsync can synchronously block before
+      // returning its Task. A dedicated background reader must own that wait.
+      Thread reader=new Thread(delegate() {
+        try {string line=Console.In.ReadLine();controlState=(line==null || line=="stop")?1:2;}
+        catch {controlState=3;}
+      });
+      reader.IsBackground=true;reader.Start();
+    }
+    public static int ControlState() {return controlState;}
     [DllImport("ole32.dll")] static extern int CoInitializeEx(IntPtr p, uint mode);
     [DllImport("ole32.dll")] static extern void CoUninitialize();
     [DllImport("ole32.dll")] static extern int CoCreateInstance(ref Guid cls, IntPtr outer, uint context, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IActivation obj);
@@ -203,6 +271,7 @@ namespace HongaiRendererCi {
 
     # Abort if a genuine process already belongs to this package. An existing
     # singleton must never be captured or killed by a probe.
+    Set-ProbeStage 'EXISTING_PROCESS_CHECK'
     foreach ($p in @(Get-CimInstance Win32_Process)) {
         try {
             $fact = [HongaiRendererCi.Native]::Read([uint32]$p.ProcessId)
@@ -211,27 +280,35 @@ namespace HongaiRendererCi {
             if ($_.Exception.Message -eq 'EXISTING_OFFICIAL_PROCESS_NO_PROBE') { throw }
         }
     }
-    $control = [Console]::In.ReadLineAsync()
+    Set-ProbeStage 'CONTROL_SETUP'
+    [HongaiRendererCi.Native]::BeginControl()
+    $controlStarted = $true
     Assert-NotStopped
+    Set-ProbeStage 'PROFILE_CREATE'
     [IO.Directory]::CreateDirectory($probeProfile) | Out-Null
     Assert-PlainDirectory $probeProfile
     $arguments = '--user-data-dir="' + $probeProfile + '" --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 --no-first-run'
+    Set-ProbeStage 'APPMODEL_ACTIVATION'
     $rootPid = [HongaiRendererCi.Native]::Activate(($family + '!' + [string]$app.Id), $arguments)
+    Set-ProbeStage 'ACTIVATED_PROCESS_VERIFY'
     $rootFact = Get-VerifiedFact $rootPid
     if ($rootFact.Created -lt $started.ToFileTimeUtc()) { Reject 'ACTIVATION_RETURNED_EXISTING_PROCESS' }
     $owned[$rootPid] = $rootFact
     $portFile = Join-Path $probeProfile 'DevToolsActivePort'
     $startupDeadline = [Math]::Min(45, $TimeoutSeconds - 2)
     while ($clock.Elapsed.TotalSeconds -lt $startupDeadline) {
+        Set-ProbeStage 'DEBUG_PORT_WAIT'
         Assert-NotStopped
         Update-OwnedProcesses
         foreach ($candidate in $defaults) { if (Test-Path -LiteralPath $candidate) { Reject 'DEFAULT_PROFILE_CREATED_FLAGS_NOT_HONORED' } }
         if (Test-Path -LiteralPath $portFile) {
+            Set-ProbeStage 'DEBUG_PORT_READ'
             $item = Get-Item -LiteralPath $portFile -Force
             if ($item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or $item.Length -gt 4096) { Reject 'DEBUG_PORT_FILE_INVALID' }
             $lines = @([IO.File]::ReadAllLines($portFile))
             $port = 0
             if ($lines.Count -lt 2 -or -not [int]::TryParse($lines[0], [ref]$port) -or $port -lt 1 -or $port -gt 65535 -or $lines[1] -cnotmatch '^/devtools/browser/[A-Za-z0-9-]+$') { Reject 'DEBUG_PORT_FILE_INVALID' }
+            Set-ProbeStage 'DEBUG_LISTENER_VERIFY'
             $listeners = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
             if ($listeners.Count -eq 0) { Start-Sleep -Milliseconds 200; continue }
             $listenerPid = [uint32]0
@@ -244,29 +321,28 @@ namespace HongaiRendererCi {
                 if ($listenerPid -ne 0 -and $listenerPid -ne $owner) { Reject 'DEBUG_LISTENER_MULTIPLE_OWNERS' }
                 $listenerPid = $owner
             }
+            Set-ProbeStage 'ISOLATED_ARGUMENT_VERIFY'
             if (-not (Test-IsolatedArguments $rootPid $probeProfile)) { Reject 'OFFICIAL_PROCESS_DID_NOT_RETAIN_ISOLATED_FLAGS' }
             $ready = $true
+            Set-ProbeStage 'READY'
             Write-Probe @{ type='ready'; port=$port; pid=$listenerPid; signatureVerified=$true; profileIsolationVerified=$true; loopbackListenerVerified=$true }
             break
         }
         Start-Sleep -Milliseconds 200
     }
     if (-not $ready) { Reject 'OFFICIAL_DEBUG_FLAGS_OR_PROFILE_NOT_AVAILABLE' }
+    Set-ProbeStage 'CONTROL_WAIT'
     while ($true) {
         if ($clock.Elapsed.TotalSeconds -ge $TimeoutSeconds) { Reject 'WINDOWS_RENDERER_PROBE_TIMEOUT' }
-        if ($control.IsCompleted) {
-            $command = $control.GetAwaiter().GetResult()
-            if ($null -eq $command -or $command -ceq 'stop') { break }
-            Reject 'WINDOWS_RENDERER_PROBE_UNKNOWN_CONTROL'
-        }
+        if ((Get-ProbeControlState) -eq 1) { break }
         Update-OwnedProcesses
         Start-Sleep -Milliseconds 200
     }
 } catch {
-    $failureCode = [string]$_.Exception.Message
-    if ($failureCode -cnotmatch '^[A-Z0-9_]{1,100}$') { $failureCode='WINDOWS_RENDERER_PROBE_REJECTED' }
-    Write-Probe @{type='error';code=$failureCode}
+    $failureCode = Get-ProbeFailureCode $_
+    Write-Probe @{type='error';stage=$probeStage;code=$failureCode}
 } finally {
+    Set-ProbeStage 'CLEANUP'
     $terminated = 0
     $cleanupVerified = $true
     if ($rootPid -ne 0) {

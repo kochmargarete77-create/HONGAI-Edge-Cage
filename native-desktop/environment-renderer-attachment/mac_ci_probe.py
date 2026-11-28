@@ -7,6 +7,7 @@ changes. stdout is a small JSON-lines control channel, never raw app/tool output
 from __future__ import annotations
 
 import json
+import importlib.util
 import os
 from pathlib import Path
 import plistlib
@@ -23,8 +24,33 @@ MAX_PROFILE_BYTES = 256 * 1024 * 1024
 MAX_PROFILE_ENTRIES = 4096
 MAX_PROCESS_OUTPUT = 1024 * 1024
 PROJECT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT / "native-capability-audit"))
-import audit_macos_app as static_audit
+
+
+def load_static_audit(project=PROJECT):
+    # Local and published native-desktop sources have two explicit layouts.
+    # Never search user paths or accept an environment-based module override.
+    project = project.resolve()
+    for name in ("native-capability-audit", "environment-capabilities"):
+        module_path = project / name / "audit_macos_app.py"
+        try:
+            if not module_path.is_file() or module_path.is_symlink():
+                continue
+            resolved = module_path.resolve(strict=True)
+            resolved.relative_to(project)
+            if resolved != module_path:
+                continue
+            spec = importlib.util.spec_from_file_location("_hongai_static_macos_audit", resolved)
+            if spec is None or spec.loader is None:
+                return None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+        except Exception:
+            return None
+    return None
+
+
+static_audit = load_static_audit()
 
 
 class ProbeError(Exception):
@@ -257,6 +283,8 @@ def cleanup_owned(process, bundle, owned):
 
 
 def signed_executable(raw_app):
+    if static_audit is None:
+        fail("STATIC_SIGNATURE_AUDIT_MODULE_UNAVAILABLE")
     try:
         app = Path(raw_app)
         if not app.is_absolute() or app.is_symlink() or app.suffix != ".app":

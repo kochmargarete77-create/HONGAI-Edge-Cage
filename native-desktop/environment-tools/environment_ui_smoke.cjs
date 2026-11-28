@@ -19,6 +19,11 @@ const watchdog=setTimeout(()=>{fs.writeFileSync(path.join(out,'ui-failure.json')
  await until('state && state.realCoherenceStatus==="COMPLETED" && !document.getElementById("coherence-results").classList.contains("hidden")');
  if(!await ev('document.getElementById("coherence-source").textContent.includes("合成测试样例") && document.getElementById("coherence-pass").textContent==="8" && document.getElementById("coherence-relations").children.length===8 && document.getElementById("coherence-uncovered").children.length===4 && state.settings===null'))throw Error('COHERENCE_INDEPENDENT_SCOPE_FAILED');
  phase='COHERENCE_SCREENSHOT';await ev('window.scrollTo(0,0)');const coherenceShot=await c('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});fs.writeFileSync(path.join(out,'ui-coherence.png'),Buffer.from(coherenceShot.data,'base64'));
+ phase='CLEANUP_PROTECTION_DIALOG';await ev('document.getElementById("cleanup-review").click()');
+ await until('document.getElementById("cleanup-dialog").open');
+ if(!await ev('state.cleanupProtection && state.cleanupProtection.budget.officialClaudeExcluded===true && state.cleanupProtection.budget.noMinimumOccupancyRequired===true && document.getElementById("cleanup-warning").textContent.includes("清理")'))throw Error('CLEANUP_PROTECTION_SCOPE_MISSING');
+ const cleanupShot=await c('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});fs.writeFileSync(path.join(out,'ui-cleanup.png'),Buffer.from(cleanupShot.data,'base64'));
+ await ev('document.getElementById("cleanup-close").click()');await until('!document.getElementById("cleanup-dialog").open');
  phase='SAVE_SETTINGS';
  await ev(`(()=>{document.getElementById('proxy').value='http://127.0.0.1:17896';document.getElementById('exit').value='198.51.100.45';document.getElementById('assessment').checked=true;document.getElementById('settings').requestSubmit();})()`);
  await until('document.getElementById("configuration").classList.contains("hidden")');

@@ -41,6 +41,20 @@ class MacProbeTests(unittest.TestCase):
         self.error("NEW_ABSOLUTE_CI_SESSION_REQUIRED", lambda: subject.prepare_session(str(session), str(self.root)))
         self.error("CI_SESSION_DIRECTORY_NOT_APPROVED", lambda: subject.prepare_session(str(self.root.parent / "must-not-create"), str(self.root)))
 
+    def test_signature_verifier_loads_both_exact_repository_layouts(self):
+        for name in ("native-capability-audit", "environment-capabilities"):
+            project = self.root / name
+            (project / name).mkdir(parents=True)
+            (project / name / "audit_macos_app.py").write_text("SYNTHETIC_MODULE_MARKER = 'fixture'\n", encoding="utf-8")
+            module = subject.load_static_audit(project)
+            self.assertIsNotNone(module)
+            self.assertEqual(module.SYNTHETIC_MODULE_MARKER, "fixture")
+
+    def test_missing_signature_verifier_never_falls_back_to_success(self):
+        self.assertIsNone(subject.load_static_audit(self.root))
+        with mock.patch.object(subject, "static_audit", None):
+            self.error("STATIC_SIGNATURE_AUDIT_MODULE_UNAVAILABLE", lambda: subject.signed_executable("/approved/Claude.app"))
+
     def test_existing_default_state_blocks_before_launch(self):
         candidates = subject.default_profile_candidates(self.root)
         self.assertTrue(subject.default_profile_absent(candidates))

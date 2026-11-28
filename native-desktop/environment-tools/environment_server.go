@@ -246,7 +246,7 @@ func (s *environmentServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(report)
 	case r.URL.Path == "/api/status" && r.Method == "GET":
 		s.mu.Lock()
-		snapshot := map[string]any{"version": environmentVersion, "busy": s.busy, "operation": s.operation, "lastCode": s.lastCode, "configurationIssue": s.configurationIssue, "inventory": s.inventory, "probe": s.probe, "settings": s.settings, "realCoherence": s.coherence, "realCoherenceStatus": s.coherenceStatus, "capabilities": map[string]bool{"officialPackageIdentityPreserved": true, "hostNetworkMutation": false, "accountRequiredForPreparation": false, "realFactCoherenceCheck": true, "hardwareSimulation": false, "nativeAllEgressEnforcement": false, "authenticatedBusinessAccepted": false, "fullEnvironmentAccepted": false}}
+		snapshot := map[string]any{"version": environmentVersion, "busy": s.busy, "operation": s.operation, "lastCode": s.lastCode, "configurationIssue": s.configurationIssue, "inventory": s.inventory, "probe": s.probe, "settings": s.settings, "realCoherence": s.coherence, "realCoherenceStatus": s.coherenceStatus, "cleanupProtection": environmentCleanupSummary(s.root), "capabilities": map[string]bool{"officialPackageIdentityPreserved": true, "hostNetworkMutation": false, "accountRequiredForPreparation": false, "realFactCoherenceCheck": true, "cleanupProtectionMarkers": true, "externalCleanerInterception": false, "hardwareSimulation": false, "nativeAllEgressEnforcement": false, "authenticatedBusinessAccepted": false, "fullEnvironmentAccepted": false}}
 		s.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(snapshot)
 	case r.URL.Path == "/api/settings" && r.Method == "POST":

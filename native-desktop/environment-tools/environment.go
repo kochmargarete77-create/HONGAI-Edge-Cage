@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const environmentVersion = "0.3.2-environment-preview"
+const environmentVersion = "0.3.3-environment-preview"
 
 type EnvironmentSettings struct {
 	Version                 int    `json:"version"`
@@ -172,6 +172,9 @@ func installEnvironment(root, self string) (EnvironmentReceipt, error) {
 	if e = secureEnvironmentDataRoot(root); e != nil {
 		return empty, e
 	}
+	// Cleanup identification is independent of working settings/login state.
+	// Conflicts are preserved and reported through its separate UI summary.
+	_ = refreshEnvironmentCleanupProtection(root)
 	if old.Runtime != "" && ownedEnvironmentRuntime(root, self) && !samePath(self, old.Runtime) {
 		actual, e := readRuntimeBytes(old.Runtime)
 		if e != nil || digest(actual) != old.RuntimeSHA {
@@ -288,6 +291,9 @@ func saveEnvironmentSettings(root string, s EnvironmentSettings) error {
 }
 func loadEnvironmentSettings(root string) (EnvironmentSettings, error) {
 	var s EnvironmentSettings
+	// Upgrade old owned installations without resetting settings or touching
+	// official Claude data. A conflict must not break a working proxy/session.
+	_ = refreshEnvironmentCleanupProtection(root)
 	b, e := readSmall(filepath.Join(root, "environment-settings.sealed"))
 	if e != nil {
 		return s, e
@@ -388,6 +394,12 @@ func removeEnvironment(root string) (map[string]any, error) {
 			return nil, errors.New("ENVIRONMENT_LINK_REQUIRES_MANUAL_REVIEW")
 		}
 		name := entry.Name()
+		if environmentCleanupProtectionName(name) {
+			if !validEnvironmentCleanupFile(root, name) {
+				return nil, errors.New("CLEANUP_PROTECTION_CONFLICT_REVIEW_REQUIRED")
+			}
+			continue
+		}
 		if allowed[name] {
 			continue
 		}
