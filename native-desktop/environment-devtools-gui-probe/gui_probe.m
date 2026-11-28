@@ -22,6 +22,8 @@ static BOOL LaunchRequested;
 static AXUIElementRef InputApp, InputWindow, InputPrompt;
 static NSMutableDictionary *UIDiagnostics;
 static AXUIElementRef InitialMainWindow;
+static int ManualAXOriginal = -1;
+static BOOL ManualAXEnableAccepted;
 
 static NSNumber *B(BOOL value) { return value ? @YES : @NO; }
 static double Now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -168,6 +170,73 @@ static NSString *AXStatus(AXError error) {
         case kAXErrorCannotComplete: return @"CANNOT_COMPLETE";
         default: return @"OTHER_AX_ERROR";
     }
+}
+static int ReadManualAccessibility(AXUIElementRef appAX, NSString *statusKey, NSString *valueKey, BOOL checking) {
+    if (checking) RequireAXOwner(appAX);
+    AXUIElementSetMessagingTimeout(appAX, 0.2f);
+    CFTypeRef value = NULL;
+    AXError error = AXUIElementCopyAttributeValue(appAX, CFSTR("AXManualAccessibility"), &value);
+    UIDiagnostics[statusKey] = AXStatus(error); UIDiagnostics[valueKey] = @"UNKNOWN";
+    if (error != kAXErrorSuccess || !value) { if (value) CFRelease(value); return -1; }
+    if (CFGetTypeID(value) != CFBooleanGetTypeID()) {
+        UIDiagnostics[statusKey] = @"TYPE_NOT_BOOLEAN"; CFRelease(value); return -1;
+    }
+    BOOL enabled = CFBooleanGetValue((CFBooleanRef)value); CFRelease(value);
+    UIDiagnostics[valueKey] = enabled ? @"TRUE" : @"FALSE";
+    return enabled ? 1 : 0;
+}
+static void EnableManualAccessibility(AXUIElementRef appAX) {
+    RequireAXOwner(appAX);
+    UIDiagnostics[@"manualAccessibilityEnableRequested"] = @NO;
+    UIDiagnostics[@"manualAccessibilityRestoreRequested"] = @NO;
+    UIDiagnostics[@"manualAccessibilityRestoreReadbackMatches"] = @NO;
+    ManualAXOriginal = ReadManualAccessibility(appAX, @"manualAccessibilityOriginalReadStatus", @"manualAccessibilityOriginalValue", YES);
+    Boolean settable = false;
+    AXError check = AXUIElementIsAttributeSettable(appAX, CFSTR("AXManualAccessibility"), &settable);
+    UIDiagnostics[@"manualAccessibilitySettableStatus"] = AXStatus(check);
+    UIDiagnostics[@"manualAccessibilitySettable"] = B(check == kAXErrorSuccess && settable);
+    if (check != kAXErrorSuccess || !settable) Fail(@"DOCUMENTED_RENDERER_ACCESSIBILITY_NOT_SETTABLE");
+    if (ManualAXOriginal < 0) Fail(@"DOCUMENTED_RENDERER_ACCESSIBILITY_ORIGINAL_NOT_OBSERVED");
+    if (ManualAXOriginal == 1) {
+        UIDiagnostics[@"manualAccessibilityEnableStatus"] = @"ALREADY_TRUE_NOT_CHANGED";
+    } else {
+        RequireAXOwner(appAX);
+        UIDiagnostics[@"manualAccessibilityEnableRequested"] = @YES;
+        AXError enabled = AXUIElementSetAttributeValue(appAX, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+        UIDiagnostics[@"manualAccessibilityEnableStatus"] = AXStatus(enabled);
+        ManualAXEnableAccepted = (enabled == kAXErrorSuccess);
+        if (!ManualAXEnableAccepted) Fail(@"DOCUMENTED_RENDERER_ACCESSIBILITY_REQUEST_FAILED");
+        // Electron publicly implements a two-second deferred activation. A
+        // false getter is not itself failure: it compares an exact AX mode.
+        Pause(2.2);
+    }
+    ReadManualAccessibility(appAX, @"manualAccessibilityReadbackStatus", @"manualAccessibilityReadbackValue", YES);
+}
+static void RestoreManualAccessibility(AXUIElementRef appAX) {
+    // This finally path must also work after cancellation/phase timeout. No
+    // Check()/Liveness() calls, no global toggles, no process-name adoption.
+    UIDiagnostics[@"manualAccessibilityRestoreRequested"] = @NO;
+    UIDiagnostics[@"manualAccessibilityRestoreReadbackMatches"] = @NO;
+    if (!ManualAXEnableAccepted) {
+        UIDiagnostics[@"manualAccessibilityRestoreStatus"] = @"NOT_CHANGED"; return;
+    }
+    if (ManualAXOriginal < 0) {
+        UIDiagnostics[@"manualAccessibilityRestoreStatus"] = @"SKIPPED_ORIGINAL_UNKNOWN"; return;
+    }
+    NSDictionary *current = Process(RootPID);
+    if (!current) {
+        UIDiagnostics[@"manualAccessibilityRestoreStatus"] = @"OWNED_PROCESS_EXITED_NO_STATE"; return;
+    }
+    pid_t owner = 0;
+    if (!Same(Owned[@(RootPID)], current) || AXUIElementGetPid(appAX, &owner) != kAXErrorSuccess || owner != RootPID) {
+        UIDiagnostics[@"manualAccessibilityRestoreStatus"] = @"OWNER_IDENTITY_CHANGED"; return;
+    }
+    AXUIElementSetMessagingTimeout(appAX, 0.2f);
+    UIDiagnostics[@"manualAccessibilityRestoreRequested"] = @YES;
+    AXError result = AXUIElementSetAttributeValue(appAX, CFSTR("AXManualAccessibility"), ManualAXOriginal ? kCFBooleanTrue : kCFBooleanFalse);
+    UIDiagnostics[@"manualAccessibilityRestoreStatus"] = AXStatus(result);
+    int after = ReadManualAccessibility(appAX, @"manualAccessibilityRestoreReadbackStatus", @"manualAccessibilityRestoreReadbackValue", NO);
+    UIDiagnostics[@"manualAccessibilityRestoreReadbackMatches"] = B(result == kAXErrorSuccess && after == ManualAXOriginal);
 }
 static BOOL AXOwned(AXUIElementRef element) {
     pid_t pid = 0;
@@ -641,6 +710,8 @@ int main(int argc, const char *argv[]) {
                 }
                 UIDiagnostics[@"initialMainWindowVerified"] = @YES;
                 UIDiagnostics[@"initialActivationVerified"] = @YES;
+                Stage(@"ENABLING_DOCUMENTED_RENDERER_ACCESSIBILITY");
+                EnableManualAccessibility(appAX);
                 InputApp = appAX; InputWindow = InitialMainWindow; InputPrompt = NULL;
                 CheckInputFocus();
                 Stage(@"DISCOVERING_PUBLIC_DEVTOOLS_MENU");
@@ -736,10 +807,14 @@ int main(int argc, const char *argv[]) {
                 Report[@"sameDevToolsWindowObserved"] = @YES;
             } @finally {
                 InputApp = NULL; InputWindow = NULL; InputPrompt = NULL;
+                RestoreManualAccessibility(appAX);
                 if (menuAction) CFRelease(menuAction);
                 if (InitialMainWindow) { CFRelease(InitialMainWindow); InitialMainWindow = NULL; }
                 CFRelease(appAX);
             }
+            if (ManualAXEnableAccepted && ManualAXOriginal >= 0 &&
+                ![UIDiagnostics[@"manualAccessibilityRestoreReadbackMatches"] boolValue])
+                Fail(@"DOCUMENTED_RENDERER_ACCESSIBILITY_RESTORE_UNCONFIRMED");
             Report[@"status"] = @"READ_ONLY_RENDERER_METADATA_OBSERVED";
             Report[@"code"] = @"STAGE1_REAL_GUI_METADATA_READBACK";
         } @catch (NSException *error) {

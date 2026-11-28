@@ -44,6 +44,8 @@ UI_BOOLEAN_KEYS = {
     "developerTopMenuObserved", "viewTopMenuObserved", "devToolsMenuItemObserved", "devToolsMenuActionInvoked",
     "initialMainWindowVerified", "initialActivationVerified",
     "devToolsStructureVerified", "consoleTabActionInvoked", "consoleTabSelected",
+    "manualAccessibilitySettable", "manualAccessibilityEnableRequested", "manualAccessibilityRestoreRequested",
+    "manualAccessibilityRestoreReadbackMatches",
 }
 UI_COUNT_KEYS = {
     "axWindowCount", "ownedWindowServerCount", "ownedOnscreenNormalWindowCount", "ownedAXWindowCount",
@@ -60,6 +62,16 @@ UI_ENUMS = {
     "devToolsMenuActionStatus": UI_AX_STATUSES,
     "consoleTabActionStatus": UI_AX_STATUSES,
     "devToolsStructureMode": {"NOT_IDENTIFIED", "DIRECT_CONSOLE_STRUCTURE", "PANELS_CONTROLS_STRUCTURE"},
+    "manualAccessibilitySettableStatus": UI_AX_STATUSES,
+    "manualAccessibilityOriginalReadStatus": UI_AX_STATUSES | {"TYPE_NOT_BOOLEAN"},
+    "manualAccessibilityReadbackStatus": UI_AX_STATUSES | {"TYPE_NOT_BOOLEAN"},
+    "manualAccessibilityRestoreReadbackStatus": UI_AX_STATUSES | {"TYPE_NOT_BOOLEAN"},
+    "manualAccessibilityOriginalValue": {"TRUE", "FALSE", "UNKNOWN"},
+    "manualAccessibilityReadbackValue": {"TRUE", "FALSE", "UNKNOWN"},
+    "manualAccessibilityRestoreReadbackValue": {"TRUE", "FALSE", "UNKNOWN"},
+    "manualAccessibilityEnableStatus": UI_AX_STATUSES | {"ALREADY_TRUE_NOT_CHANGED"},
+    "manualAccessibilityRestoreStatus": UI_AX_STATUSES | {"NOT_CHANGED", "SKIPPED_ORIGINAL_UNKNOWN",
+                                                          "OWNED_PROCESS_EXITED_NO_STATE", "OWNER_IDENTITY_CHANGED"},
 }
 
 
@@ -243,6 +255,7 @@ def parse_report(data, run_id):
         if ui.get("initialMainWindowVerified") is not True or ui.get("initialActivationVerified") is not True:
             fail("NATIVE_GUI_INITIAL_WINDOW_EVIDENCE_INCOMPLETE")
         validate_structure_evidence(ui)
+        validate_manual_accessibility_evidence(ui)
         zone = report.get("initialTimeZone")
         if not isinstance(zone, str) or not re.fullmatch(r"[A-Za-z0-9_+/-]{1,96}", zone) or report.get("confirmationTimeZone") != zone:
             fail("NATIVE_GUI_TIMEZONE_CONFIRMATION_INVALID")
@@ -278,6 +291,38 @@ def validate_structure_evidence(value):
             value.get("devToolsCustomizeButtonCount") != 1 or value.get("consoleTabActionInvoked") is not True or
             value.get("consoleTabSelected") is not True):
         fail("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE")
+
+
+def validate_manual_accessibility_evidence(value):
+    """A supported request/readback trace never replaces actual renderer evidence."""
+    validate_ui_diagnostics(value)
+    if (value.get("manualAccessibilitySettableStatus") != "OBSERVED" or
+            value.get("manualAccessibilitySettable") is not True or
+            value.get("manualAccessibilityOriginalReadStatus") != "OBSERVED"):
+        fail("NATIVE_GUI_MANUAL_ACCESSIBILITY_EVIDENCE_INCOMPLETE")
+    read_status = value.get("manualAccessibilityReadbackStatus")
+    read_value = value.get("manualAccessibilityReadbackValue")
+    if (read_status not in UI_AX_STATUSES | {"TYPE_NOT_BOOLEAN"} or
+            read_value not in {"TRUE", "FALSE", "UNKNOWN"} or
+            (read_status == "OBSERVED") != (read_value in {"TRUE", "FALSE"})):
+        fail("NATIVE_GUI_MANUAL_ACCESSIBILITY_EVIDENCE_INCOMPLETE")
+    original = value.get("manualAccessibilityOriginalValue")
+    if original == "TRUE":
+        if (value.get("manualAccessibilityEnableRequested") is False and
+                value.get("manualAccessibilityEnableStatus") == "ALREADY_TRUE_NOT_CHANGED" and
+                value.get("manualAccessibilityRestoreRequested") is False and
+                value.get("manualAccessibilityRestoreStatus") == "NOT_CHANGED"):
+            return
+    elif original == "FALSE":
+        if (value.get("manualAccessibilityEnableRequested") is True and
+                value.get("manualAccessibilityEnableStatus") == "OBSERVED" and
+                value.get("manualAccessibilityRestoreRequested") is True and
+                value.get("manualAccessibilityRestoreStatus") == "OBSERVED" and
+                value.get("manualAccessibilityRestoreReadbackStatus") == "OBSERVED" and
+                value.get("manualAccessibilityRestoreReadbackValue") == "FALSE" and
+                value.get("manualAccessibilityRestoreReadbackMatches") is True):
+            return
+    fail("NATIVE_GUI_MANUAL_ACCESSIBILITY_EVIDENCE_INCOMPLETE")
 
 
 def compile_broker(session, home):

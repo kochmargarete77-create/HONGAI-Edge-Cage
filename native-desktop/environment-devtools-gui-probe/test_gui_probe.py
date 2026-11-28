@@ -41,7 +41,14 @@ class GuiProbeFixtures(unittest.TestCase):
                       uiDiagnostics={"initialMainWindowVerified": True, "initialActivationVerified": True,
                                      "newOwnedWindowCount": 1, "newDevToolsCandidateCount": 1,
                                      "devToolsStructureVerified": True, "devToolsStructureMode": "DIRECT_CONSOLE_STRUCTURE",
-                                     "consolePromptCount": 1, "consoleOutputStructureCount": 1})
+                                     "consolePromptCount": 1, "consoleOutputStructureCount": 1,
+                                     "manualAccessibilitySettableStatus": "OBSERVED", "manualAccessibilitySettable": True,
+                                     "manualAccessibilityOriginalReadStatus": "OBSERVED", "manualAccessibilityOriginalValue": "FALSE",
+                                     "manualAccessibilityEnableRequested": True, "manualAccessibilityEnableStatus": "OBSERVED",
+                                     "manualAccessibilityReadbackStatus": "OBSERVED", "manualAccessibilityReadbackValue": "FALSE",
+                                     "manualAccessibilityRestoreRequested": True, "manualAccessibilityRestoreStatus": "OBSERVED",
+                                     "manualAccessibilityRestoreReadbackStatus": "OBSERVED", "manualAccessibilityRestoreReadbackValue": "FALSE",
+                                     "manualAccessibilityRestoreReadbackMatches": True})
         return result
 
     def parse(self, value):
@@ -199,6 +206,45 @@ class GuiProbeFixtures(unittest.TestCase):
                    lambda: subject.validate_ui_diagnostics({"actualConsoleLabel": "SYNTHETIC_PRIVATE"}))
         self.error("NATIVE_GUI_UI_DIAGNOSTIC_ENUM_INVALID",
                    lambda: subject.validate_ui_diagnostics({"devToolsStructureMode": "TITLE_MATCH"}))
+
+    def test_manual_accessibility_needs_supported_settable_and_actual_request_trace(self):
+        evidence = self.record()["uiDiagnostics"]
+        for key, value in (("manualAccessibilitySettableStatus", "UNSUPPORTED"),
+                           ("manualAccessibilitySettable", False), ("manualAccessibilityEnableRequested", False),
+                           ("manualAccessibilityEnableStatus", "CANNOT_COMPLETE")):
+            with self.subTest(key=key):
+                self.error("NATIVE_GUI_MANUAL_ACCESSIBILITY_EVIDENCE_INCOMPLETE",
+                           lambda key=key, value=value: subject.validate_manual_accessibility_evidence({**evidence, key: value}))
+
+    def test_manual_false_or_unavailable_getter_does_not_replace_structural_gate(self):
+        report = self.record()  # Exact-mode getter FALSE is an observation, not enable failure.
+        self.assertEqual(self.parse(report)["status"], "READ_ONLY_RENDERER_METADATA_OBSERVED")
+        report["uiDiagnostics"].update(manualAccessibilityReadbackStatus="UNSUPPORTED", manualAccessibilityReadbackValue="UNKNOWN")
+        self.assertEqual(self.parse(report)["status"], "READ_ONLY_RENDERER_METADATA_OBSERVED")
+        report["uiDiagnostics"]["consoleOutputStructureCount"] = 0
+        self.error("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE", lambda: self.parse(report))
+
+    def test_manual_known_boolean_requires_own_restore_request_and_matching_readback(self):
+        evidence = self.record()["uiDiagnostics"]
+        for key, value in (("manualAccessibilityRestoreRequested", False), ("manualAccessibilityRestoreStatus", "OWNER_IDENTITY_CHANGED"),
+                           ("manualAccessibilityRestoreReadbackMatches", False), ("manualAccessibilityRestoreReadbackValue", "TRUE")):
+            with self.subTest(key=key):
+                self.error("NATIVE_GUI_MANUAL_ACCESSIBILITY_EVIDENCE_INCOMPLETE",
+                           lambda key=key, value=value: subject.validate_manual_accessibility_evidence({**evidence, key: value}))
+        subject.validate_manual_accessibility_evidence({**evidence, "manualAccessibilityOriginalValue": "TRUE",
+            "manualAccessibilityEnableRequested": False, "manualAccessibilityEnableStatus": "ALREADY_TRUE_NOT_CHANGED",
+            "manualAccessibilityRestoreRequested": False, "manualAccessibilityRestoreStatus": "NOT_CHANGED"})
+
+    def test_manual_unknown_original_or_unknown_readback_is_not_silently_false(self):
+        evidence = self.record()["uiDiagnostics"]
+        self.error("NATIVE_GUI_MANUAL_ACCESSIBILITY_EVIDENCE_INCOMPLETE", lambda: subject.validate_manual_accessibility_evidence({
+            **evidence, "manualAccessibilityOriginalReadStatus": "TYPE_NOT_BOOLEAN", "manualAccessibilityOriginalValue": "UNKNOWN"}))
+        self.error("NATIVE_GUI_MANUAL_ACCESSIBILITY_EVIDENCE_INCOMPLETE", lambda: subject.validate_manual_accessibility_evidence({
+            **evidence, "manualAccessibilityReadbackStatus": "OBSERVED", "manualAccessibilityReadbackValue": "UNKNOWN"}))
+        report = self.record()
+        report.update(status="NOT_ACCEPTED", code="DOCUMENTED_RENDERER_ACCESSIBILITY_ORIGINAL_NOT_OBSERVED")
+        report["uiDiagnostics"].update(manualAccessibilityOriginalReadStatus="UNSUPPORTED", manualAccessibilityOriginalValue="UNKNOWN")
+        self.assertEqual(self.parse(report)["status"], "NOT_ACCEPTED")
 
 
 if __name__ == "__main__":

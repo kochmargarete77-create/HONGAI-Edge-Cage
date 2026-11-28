@@ -28,52 +28,66 @@ type ResourceUsage struct {
 	Status         string `json:"status"`
 }
 type RoleObservation struct {
-	Kind       string `json:"kind"`
-	Mode       string `json:"mode"`
-	EvidenceID string `json:"evidenceId"`
+	Kind           string `json:"kind"`
+	Mode           string `json:"mode"`
+	EvidenceID     string `json:"evidenceId"`
+	IntegrityBasis string `json:"integrityBasis"`
+}
+
+type ExclusionObservation struct {
+	Kind                 string `json:"kind"`
+	Mode                 string `json:"mode"`
+	EvidenceID           string `json:"evidenceId"`
+	ExplicitPathDeclared bool   `json:"explicitPathDeclared"`
 }
 
 // Report intentionally has no absolute or relative filesystem paths. Registry
 // paths and transaction destinations belong only in the private local ledger.
 type Report struct {
-	Schema                      string            `json:"schema"`
-	Status                      string            `json:"status"`
-	ObservedUTC                 string            `json:"observedUtc"`
-	Scope                       string            `json:"scope"`
-	Revision                    uint64            `json:"revision"`
-	Budget                      Budget            `json:"budget"`
-	Resources                   []ResourceUsage   `json:"resources"`
-	Roles                       []RoleObservation `json:"roles"`
-	Findings                    []Finding         `json:"findings"`
-	CatalogComplete             bool              `json:"catalogComplete"`
-	CurrentLogicalBytes         uint64            `json:"currentLogicalBytes"`
-	CurrentAllocatedBytes       uint64            `json:"currentAllocatedBytes"`
-	StableChargedBytes          uint64            `json:"stableChargedBytes"`
-	PlannedAdditionalBytes      uint64            `json:"plannedAdditionalBytes"`
-	RetainedOldVersionBytes     uint64            `json:"retainedOldVersionBytes"`
-	OutstandingReservedBytes    uint64            `json:"outstandingReservedBytes"`
-	ProjectedUpdatePeakBytes    uint64            `json:"projectedUpdatePeakBytes"`
-	WithinDesignBudget          bool              `json:"withinDesignBudget"`
-	ActiveReservations          int               `json:"activeReservations"`
-	FullDeploymentMeasured      bool              `json:"fullDeploymentMeasured"`
-	OfficialClaudeExcluded      bool              `json:"officialClaudeExcluded"`
-	BusinessProjectsExcluded    bool              `json:"businessProjectsExcluded"`
-	OSHardQuotaEnforced         bool              `json:"osHardQuotaEnforced"`
-	ExternalWritesIntercepted   bool              `json:"externalWritesIntercepted"`
-	InstalledWritersIntegrated  bool              `json:"installedWritersIntegrated"`
-	PowerLossDurabilityAccepted bool              `json:"powerLossDurabilityAccepted"`
-	DirectoryMetadataIncluded   bool              `json:"directoryMetadataIncluded"`
-	SuppliedSpaceProbe          bool              `json:"suppliedSpaceProbe"`
-	ControlledWriterAPIScope    string            `json:"controlledWriterApiScope"`
-	fingerprint                 string
-	spaces                      map[string]Space
-	reservations                []reservationRecord
+	Schema                           string                 `json:"schema"`
+	Status                           string                 `json:"status"`
+	ObservedUTC                      string                 `json:"observedUtc"`
+	Scope                            string                 `json:"scope"`
+	Revision                         uint64                 `json:"revision"`
+	ProgramBindingRevision           uint64                 `json:"programBindingRevision"`
+	Budget                           Budget                 `json:"budget"`
+	Resources                        []ResourceUsage        `json:"resources"`
+	Roles                            []RoleObservation      `json:"roles"`
+	Exclusions                       []ExclusionObservation `json:"exclusions"`
+	ExclusionPathsEnumerated         bool                   `json:"exclusionPathsEnumerated"`
+	ExcludedResourceAbsenceVerified  bool                   `json:"excludedResourceAbsenceVerified"`
+	PolicyOnlyExclusions             bool                   `json:"policyOnlyExclusions"`
+	RetainedOldVersionBreakdownKnown bool                   `json:"retainedOldVersionBreakdownKnown"`
+	Findings                         []Finding              `json:"findings"`
+	CatalogComplete                  bool                   `json:"catalogComplete"`
+	CurrentLogicalBytes              uint64                 `json:"currentLogicalBytes"`
+	CurrentAllocatedBytes            uint64                 `json:"currentAllocatedBytes"`
+	StableChargedBytes               uint64                 `json:"stableChargedBytes"`
+	PlannedAdditionalBytes           uint64                 `json:"plannedAdditionalBytes"`
+	RetainedOldVersionBytes          uint64                 `json:"retainedOldVersionBytes"`
+	OutstandingReservedBytes         uint64                 `json:"outstandingReservedBytes"`
+	ProjectedUpdatePeakBytes         uint64                 `json:"projectedUpdatePeakBytes"`
+	WithinDesignBudget               bool                   `json:"withinDesignBudget"`
+	ActiveReservations               int                    `json:"activeReservations"`
+	FullDeploymentMeasured           bool                   `json:"fullDeploymentMeasured"`
+	OfficialClaudeExcluded           bool                   `json:"officialClaudeExcluded"`
+	BusinessProjectsExcluded         bool                   `json:"businessProjectsExcluded"`
+	OSHardQuotaEnforced              bool                   `json:"osHardQuotaEnforced"`
+	ExternalWritesIntercepted        bool                   `json:"externalWritesIntercepted"`
+	InstalledWritersIntegrated       bool                   `json:"installedWritersIntegrated"`
+	PowerLossDurabilityAccepted      bool                   `json:"powerLossDurabilityAccepted"`
+	DirectoryMetadataIncluded        bool                   `json:"directoryMetadataIncluded"`
+	SuppliedSpaceProbe               bool                   `json:"suppliedSpaceProbe"`
+	ControlledWriterAPIScope         string                 `json:"controlledWriterApiScope"`
+	fingerprint                      string
+	spaces                           map[string]Space
+	reservations                     []reservationRecord
 }
 
 func newReport(l *Ledger) Report {
 	return Report{Schema: "hongai.capacity-measurement.v1", Status: "UNKNOWN", ObservedUTC: time.Now().UTC().Format(time.RFC3339Nano),
-		Scope: "EXPLICIT_CATALOG_CURRENT_FILES_AND_CONSERVATIVE_RESERVATIONS_NOT_FULL_DEPLOYMENT", Revision: l.manifest.Revision, Budget: l.manifest.Budget,
-		Resources: []ResourceUsage{}, Roles: []RoleObservation{}, Findings: []Finding{}, OfficialClaudeExcluded: true, BusinessProjectsExcluded: true,
+		Scope: "EXPLICIT_CATALOG_CURRENT_FILES_AND_CONSERVATIVE_RESERVATIONS_NOT_FULL_DEPLOYMENT", Revision: l.manifest.Revision, ProgramBindingRevision: l.manifest.ProgramBindingRevision, Budget: l.manifest.Budget,
+		Resources: []ResourceUsage{}, Roles: []RoleObservation{}, Exclusions: []ExclusionObservation{}, Findings: []Finding{}, OfficialClaudeExcluded: true, BusinessProjectsExcluded: true,
 		SuppliedSpaceProbe: l.options.SpaceProbe != nil, ControlledWriterAPIScope: "NEW_FILES_THROUGH_THIS_LEDGER_ONLY_NO_OVERWRITE_NO_RECOVERY_DELETION", spaces: map[string]Space{}}
 }
 func (r *Report) finding(id, code string) {
@@ -127,6 +141,10 @@ func accountFile(root *os.Root, name string, before os.FileInfo, expected string
 func stringMustJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
 
 func scanResource(resource Resource, o Options) (treeUsage, error) {
+	return scanResourceWithStages(resource, o, nil)
+}
+
+func scanResourceWithStages(resource Resource, o Options, knownStages map[string]reservationRecord) (treeUsage, error) {
 	u := treeUsage{}
 	initial, err := checkedPath(resource.Path, resource.Mode == "DIRECTORY")
 	if err != nil {
@@ -206,7 +224,10 @@ func scanResource(resource Resource, o Options) (treeUsage, error) {
 						return failure("CAPACITY_ENTRY_UNKNOWN_OR_LINKED")
 					}
 					if strings.HasPrefix(name, ".hongai-capacity-stage-") {
-						return failure("CAPACITY_INCOMPLETE_TRANSACTION_REVIEW_REQUIRED")
+						record, known := knownStages[path]
+						if !known || record.Phase != "COPYING" || record.Plan.ResourceID != resource.ID || !info.Mode().IsRegular() || info.Size() < 0 || uint64(info.Size()) > record.PayloadCharge {
+							return failure("CAPACITY_INCOMPLETE_TRANSACTION_REVIEW_REQUIRED")
+						}
 					}
 					if info.IsDir() {
 						if se = walk(path, depth+1); se != nil {
@@ -215,6 +236,17 @@ func scanResource(resource Resource, o Options) (treeUsage, error) {
 					} else {
 						if se = addFile(path, info, ""); se != nil {
 							return se
+						}
+						if record, known := knownStages[path]; known {
+							file, e := root.Open(path)
+							if e != nil {
+								return failure("CAPACITY_STAGE_ALLOCATION_UNKNOWN")
+							}
+							logical, allocated, e := fileFacts(file)
+							file.Close()
+							if e != nil || logical > record.PayloadCharge || allocated > record.PayloadCharge {
+								return failure("CAPACITY_STAGE_ALLOCATION_UNKNOWN")
+							}
 						}
 					}
 				}
@@ -245,6 +277,10 @@ func scanResource(resource Resource, o Options) (treeUsage, error) {
 }
 
 func (l *Ledger) measureOnce() Report {
+	return l.measureOnceWithHeld(false)
+}
+
+func (l *Ledger) measureOnceWithHeld(allowHeld bool) Report {
 	r := newReport(l)
 	current, err := readRegular(filepath.Join(l.root, "manifest.json"), maxMetadataBytes)
 	if err != nil || digest(current) != l.manifestDigest {
@@ -256,9 +292,26 @@ func (l *Ledger) measureOnce() Report {
 		return r
 	}
 	roles := map[string]bool{}
+	sharedRecovery := false
 	for _, role := range l.manifest.Roles {
 		roles[role.Kind] = true
-		r.Roles = append(r.Roles, RoleObservation{role.Kind, role.Mode, role.Evidence.ID})
+		basis := "DECLARED_BUILD_EVIDENCE_NOT_RUNTIME_INTEGRITY"
+		if role.Mode == "RESOURCE" {
+			basis = "REGISTERED_RESOURCE_CURRENT_FILES"
+		}
+		if role.Mode == "COLOCATED" {
+			basis = "SHARED_DATA_DIRECTORY_CAPACITY_ONLY_NOT_PROGRAM_HASH_ATTESTATION"
+			if role.Kind == "recovery" {
+				sharedRecovery = true
+			}
+		}
+		r.Roles = append(r.Roles, RoleObservation{role.Kind, role.Mode, role.Evidence.ID, basis})
+	}
+	for _, excluded := range l.manifest.Exclusions {
+		r.Exclusions = append(r.Exclusions, ExclusionObservation{excluded.Kind, excluded.Mode, excluded.Evidence.ID, excluded.Mode == "OUTSIDE_CATALOG"})
+		if excluded.Mode == "POLICY_OUTSIDE_CATALOG" {
+			r.PolicyOnlyExclusions = true
+		}
 	}
 	for _, kind := range kinds {
 		if !roles[kind] {
@@ -272,7 +325,7 @@ func (l *Ledger) measureOnce() Report {
 		r.reservations = records
 		r.ActiveReservations = len(records)
 		for _, record := range records {
-			if record.Phase != "RESERVED" {
+			if record.Phase != "RESERVED" && !allowHeld {
 				r.finding(record.Plan.ResourceID, "CAPACITY_CRASH_RESERVATION_REVIEW_REQUIRED")
 			}
 			if r.OutstandingReservedBytes, err = add(r.OutstandingReservedBytes, record.PayloadCharge); err != nil {
@@ -291,7 +344,16 @@ func (l *Ledger) measureOnce() Report {
 	fingerprints := []string{}
 	for _, resource := range resources {
 		usage := ResourceUsage{ID: resource.ID, Kind: resource.Kind, Mode: resource.Mode, Status: "UNKNOWN"}
-		scanned, e := scanResource(resource, l.options)
+		var knownStages map[string]reservationRecord
+		if allowHeld {
+			knownStages = map[string]reservationRecord{}
+			for _, record := range records {
+				if record.Phase == "COPYING" && record.Plan.ResourceID == resource.ID {
+					knownStages[".hongai-capacity-stage-"+record.ID] = record
+				}
+			}
+		}
+		scanned, e := scanResourceWithStages(resource, l.options, knownStages)
 		if e != nil {
 			r.finding(resource.ID, e.Error())
 		} else {
@@ -344,6 +406,7 @@ func (l *Ledger) measureOnce() Report {
 	sort.Strings(fingerprints)
 	r.fingerprint = digest([]byte(strings.Join(fingerprints, "\n")))
 	r.CatalogComplete = len(r.Findings) == 0
+	r.RetainedOldVersionBreakdownKnown = r.CatalogComplete && !sharedRecovery
 	if r.CatalogComplete {
 		r.WithinDesignBudget = peak <= l.manifest.Budget.MaximumBytes
 		if r.WithinDesignBudget {

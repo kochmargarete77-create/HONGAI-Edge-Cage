@@ -30,6 +30,7 @@ type reservationRecord struct {
 	PayloadCharge          uint64 `json:"payloadCharge"`
 	ControlTransientCharge uint64 `json:"controlTransientCharge"`
 	CreatedUTC             string `json:"createdUtc"`
+	StageIdentity          string `json:"stageIdentity,omitempty"`
 }
 type Reservation struct {
 	ID                       string `json:"id"`
@@ -273,6 +274,12 @@ func (l *Ledger) acquire(ctx context.Context) (func(), error) {
 		f.Close()
 		return nil, failure("CAPACITY_LOCK_IDENTITY_CHANGED")
 	}
+	b, err := readRegular(filepath.Join(l.root, "manifest.json"), maxMetadataBytes)
+	if err != nil || digest(b) != l.manifestDigest {
+		unlock()
+		f.Close()
+		return nil, failure("CAPACITY_CATALOG_CHANGED_REOPEN_REQUIRED")
+	}
 	return func() { unlock(); f.Close() }, nil
 }
 
@@ -310,7 +317,7 @@ func (l *Ledger) readReservations() ([]reservationRecord, error) {
 			return nil, failure("CAPACITY_RESERVATION_INCOMPLETE")
 		}
 		var record reservationRecord
-		if strictJSON(b, &record) != nil || record.Schema != "hongai.capacity-reservation.v1" || record.LedgerID != l.manifest.LedgerID || record.Revision != l.manifest.Revision || record.ID != id || (record.Phase != "RESERVED" && record.Phase != "COPYING") || record.PayloadCharge < record.Plan.Bytes || record.PayloadCharge > l.manifest.Budget.MaximumBytes || record.ControlTransientCharge < recordBytes || record.ControlTransientCharge > l.manifest.Budget.MaximumBytes {
+		if strictJSON(b, &record) != nil || record.Schema != "hongai.capacity-reservation.v1" || record.LedgerID != l.manifest.LedgerID || record.Revision != l.manifest.Revision || record.ID != id || (record.Phase != "RESERVED" && record.Phase != "COPYING") || record.PayloadCharge < record.Plan.Bytes || record.PayloadCharge > l.manifest.Budget.MaximumBytes || record.ControlTransientCharge < recordBytes || record.ControlTransientCharge > l.manifest.Budget.MaximumBytes || (record.StageIdentity != "" && (!hashPattern.MatchString(record.StageIdentity) || record.Phase == "RESERVED")) {
 			return nil, failure("CAPACITY_RESERVATION_INVALID")
 		}
 		if _, e = l.validatePlan(record.Plan); e != nil {
@@ -337,11 +344,21 @@ func (l *Ledger) validatePlan(p Plan) (Resource, error) {
 	if !validRelative(p.RelativePath) || !hashPattern.MatchString(p.SHA256) || p.Bytes > l.manifest.Budget.MaximumBytes {
 		return resource, failure("CAPACITY_WRITE_PLAN_INVALID")
 	}
-	expectedPurpose := map[string]string{"data": "DATA", "cache": "CACHE", "update": "UPDATE_STAGING", "recovery": "RECOVERY_BACKUP"}[resource.Kind]
-	if expectedPurpose == "" || p.Purpose != expectedPurpose {
+	requiredRole := map[string]string{"DATA": "data", "CACHE": "cache", "UPDATE_STAGING": "update", "RECOVERY_BACKUP": "recovery"}[p.Purpose]
+	if requiredRole == "" {
 		return resource, failure("CAPACITY_PURPOSE_DOES_NOT_MATCH_RESOURCE")
 	}
-	return resource, nil
+	for _, role := range l.manifest.Roles {
+		if role.Kind != requiredRole || (role.Mode != "RESOURCE" && role.Mode != "COLOCATED") {
+			continue
+		}
+		for _, id := range role.Resources {
+			if id == resource.ID {
+				return resource, nil
+			}
+		}
+	}
+	return resource, failure("CAPACITY_WRITE_PURPOSE_NOT_EXPLICITLY_AUTHORIZED")
 }
 
 func (l *Ledger) writeRecord(record reservationRecord, replace bool) error {
@@ -550,7 +567,7 @@ func (l *Ledger) Reserve(ctx context.Context, p Plan) (Reservation, Report, erro
 	if err != nil {
 		return empty, r, err
 	}
-	record := reservationRecord{"hongai.capacity-reservation.v1", l.manifest.LedgerID, l.manifest.Revision, id, "RESERVED", p, payload, controlCharge, time.Now().UTC().Format(time.RFC3339Nano)}
+	record := reservationRecord{Schema: "hongai.capacity-reservation.v1", LedgerID: l.manifest.LedgerID, Revision: l.manifest.Revision, ID: id, Phase: "RESERVED", Plan: p, PayloadCharge: payload, ControlTransientCharge: controlCharge, CreatedUTC: time.Now().UTC().Format(time.RFC3339Nano)}
 	if err = l.writeRecord(record, false); err != nil {
 		return empty, r, err
 	}
@@ -625,6 +642,26 @@ func (l *Ledger) CopyNew(ctx context.Context, id string, input io.Reader) (Write
 		return empty, failure("CAPACITY_STAGE_CREATE_FAILED_RESERVATION_RETAINED")
 	}
 	defer f.Close()
+	record.StageIdentity, err = nativeFileIdentity(f)
+	if err != nil {
+		return empty, err
+	}
+	if err = l.writeRecord(record, true); err != nil {
+		return empty, err
+	}
+	// Fix the final EOF before large sequential writes. NTFS otherwise grows
+	// allocation speculatively up to roughly a MiB beyond a streaming EOF. This
+	// does not increase the ticket or relax its actual-allocation guard. Small
+	// bounded bootstrap metadata keeps its literal written prefix for resume.
+	if record.Plan.Bytes > 64<<10 {
+		if err = f.Truncate(int64(record.Plan.Bytes)); err != nil {
+			return empty, failure("CAPACITY_STAGE_FINAL_EOF_FAILED_RESERVATION_RETAINED")
+		}
+		logical, allocated, e := fileFacts(f)
+		if e != nil || logical != record.Plan.Bytes || allocated > record.PayloadCharge {
+			return empty, failure("CAPACITY_STAGE_ALLOCATION_UNKNOWN_RESERVATION_RETAINED")
+		}
+	}
 	h := sha256.New()
 	var total uint64
 	buffer := make([]byte, 64<<10)
@@ -725,6 +762,17 @@ func (l *Ledger) reconcileCommittedLocked(record reservationRecord) error {
 	logical, allocated, _, err := accountFile(root, record.Plan.RelativePath, before, record.Plan.SHA256)
 	if err != nil || logical != record.Plan.Bytes || allocated > record.PayloadCharge {
 		return failure("CAPACITY_COMMITTED_TARGET_NOT_VERIFIED_NO_RELEASE")
+	}
+	if record.StageIdentity != "" {
+		f, e := root.Open(record.Plan.RelativePath)
+		if e != nil {
+			return failure("CAPACITY_COMMITTED_TARGET_IDENTITY_CHANGED")
+		}
+		id, e := nativeFileIdentity(f)
+		f.Close()
+		if e != nil || id != record.StageIdentity {
+			return failure("CAPACITY_COMMITTED_TARGET_IDENTITY_CHANGED")
+		}
 	}
 	return l.removeReservation(record.ID)
 }

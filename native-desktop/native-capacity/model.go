@@ -20,6 +20,7 @@ const Owner = "HONGAI_DEPLOYMENT_CAPACITY"
 const recordBytes = 8192
 const maxMetadataBytes = 1 << 20
 const maximumReservations = 4096
+const maximumRetainedProgramSources = 64
 
 var kinds = []string{"program", "dependency", "data", "cache", "update", "recovery"}
 var tokenPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,63}$`)
@@ -60,6 +61,8 @@ type Resource struct {
 
 // All six roles need an explicit declaration. RESOURCE identifies real roots;
 // EMBEDDED requires a real program resource (e.g. statically linked Go);
+// COLOCATED explicitly shares one dedicated data directory with build evidence
+// but does not claim executable integrity or independently classified bytes;
 // NOT_USED_BY_BUILD requires build evidence, not a fabricated empty directory.
 type Role struct {
 	Kind      string   `json:"kind"`
@@ -71,7 +74,7 @@ type Role struct {
 type Exclusion struct {
 	Kind     string   `json:"kind"`           // official_claude or business_project
 	Path     string   `json:"path,omitempty"` // Never traversed or measured.
-	Mode     string   `json:"mode"`           // OUTSIDE_CATALOG or NOT_INSTALLED
+	Mode     string   `json:"mode"`           // OUTSIDE_CATALOG, NOT_INSTALLED or POLICY_OUTSIDE_CATALOG
 	Evidence Evidence `json:"evidence"`
 }
 
@@ -91,17 +94,38 @@ func DefaultBudget() Budget {
 // This initial module never asserts complete installed-product/OS-cache
 // coverage. Installer/writer integration must be verified separately.
 type Manifest struct {
-	Schema      string      `json:"schema"`
-	Owner       string      `json:"owner"`
-	Version     int         `json:"version"`
-	Revision    uint64      `json:"revision"`
-	LedgerID    string      `json:"ledgerId"`
-	ControlRoot string      `json:"controlRoot"`
-	Budget      Budget      `json:"budget"`
-	Resources   []Resource  `json:"resources"`
-	Roles       []Role      `json:"roles"`
-	Exclusions  []Exclusion `json:"exclusions"`
+	Schema                 string                `json:"schema"`
+	Owner                  string                `json:"owner"`
+	Version                int                   `json:"version"`
+	Revision               uint64                `json:"revision"`
+	ProgramBindingRevision uint64                `json:"programBindingRevision,omitempty"`
+	ProgramBindingHistory  []ProgramBindingAudit `json:"programBindingHistory,omitempty"`
+	LedgerID               string                `json:"ledgerId"`
+	ControlRoot            string                `json:"controlRoot"`
+	Budget                 Budget                `json:"budget"`
+	Resources              []Resource            `json:"resources"`
+	Roles                  []Role                `json:"roles"`
+	Exclusions             []Exclusion           `json:"exclusions"`
 }
+
+// Program source history is committed atomically with the manifest. It records
+// external caller evidence, not a claim that this library validated a runtime
+// receipt's application-specific semantics. No source paths appear here.
+type ProgramBindingAudit struct {
+	BindingID                  string   `json:"bindingId"`
+	ResourceID                 string   `json:"resourceId"`
+	PreviousManifestSHA256     string   `json:"previousManifestSha256"`
+	PreviousSourceSHA256       string   `json:"previousSourceSha256"`
+	SourceSHA256               string   `json:"sourceSha256"`
+	SourceEvidence             Evidence `json:"sourceEvidence"`
+	PreservedRuntimeEvidence   Evidence `json:"preservedRuntimeEvidence"`
+	ProgramBindingRevision     uint64   `json:"programBindingRevision"`
+	CreatedUTC                 string   `json:"createdUtc"`
+	RetainedPreviousResourceID string   `json:"retainedPreviousResourceId,omitempty"`
+	PromotedResourceID         string   `json:"promotedResourceId,omitempty"`
+}
+
+func (l *Ledger) ManifestDigest() string { return l.manifestDigest }
 
 type Space struct {
 	AvailableBytes uint64
@@ -179,6 +203,14 @@ func validateManifest(m Manifest, root string) error {
 	if len(m.Resources) == 0 || len(m.Resources) > 128 || len(m.Roles) > 6 || len(m.Exclusions) > 64 {
 		return failure("CAPACITY_CATALOG_SIZE_INVALID")
 	}
+	if len(m.ProgramBindingHistory) > maximumReservations || uint64(len(m.ProgramBindingHistory)) != m.ProgramBindingRevision {
+		return failure("CAPACITY_PROGRAM_BINDING_HISTORY_INVALID")
+	}
+	for i, a := range m.ProgramBindingHistory {
+		if a.ProgramBindingRevision != uint64(i)+1 || !idPattern.MatchString(a.BindingID) || !tokenPattern.MatchString(a.ResourceID) || !hashPattern.MatchString(a.PreviousManifestSHA256) || !hashPattern.MatchString(a.PreviousSourceSHA256) || !hashPattern.MatchString(a.SourceSHA256) || !validEvidence(a.SourceEvidence) || !validEvidence(a.PreservedRuntimeEvidence) {
+			return failure("CAPACITY_PROGRAM_BINDING_HISTORY_INVALID")
+		}
+	}
 	seen := map[string]bool{}
 	paths := []string{root}
 	for _, r := range m.Resources {
@@ -194,9 +226,11 @@ func validateManifest(m Manifest, root string) error {
 			return failure("CAPACITY_PROGRAM_FILE_NEEDS_HASH_AND_READ_ONLY_REGISTRATION")
 		}
 		if r.Mode == "DIRECTORY" {
-			base := strings.ToLower(filepath.Base(p))
-			if !r.Dedicated || base == "desktop" || base == "downloads" || base == "documents" || base == "appdata" || base == "local" || base == "roaming" || base == "users" || base == "applications" || base == "program files" || base == "windows" {
+			if !r.Dedicated {
 				return failure("CAPACITY_SHARED_DIRECTORY_REJECTED")
+			}
+			if err := ValidateDedicatedDirectory(p); err != nil {
+				return err
 			}
 		}
 		for _, other := range paths {
@@ -218,10 +252,10 @@ func validateManifest(m Manifest, root string) error {
 			}
 			continue
 		}
-		if r.Mode != "RESOURCE" && r.Mode != "EMBEDDED" {
+		if r.Mode != "RESOURCE" && r.Mode != "EMBEDDED" && r.Mode != "COLOCATED" {
 			return failure("CAPACITY_ROLE_MODE_INVALID")
 		}
-		if len(r.Resources) == 0 || (r.Mode == "EMBEDDED" && !validEvidence(r.Evidence)) {
+		if len(r.Resources) == 0 || ((r.Mode == "EMBEDDED" || r.Mode == "COLOCATED") && !validEvidence(r.Evidence)) {
 			return failure("CAPACITY_ROLE_RESOURCE_EVIDENCE_REQUIRED")
 		}
 		ids := map[string]bool{}
@@ -231,7 +265,7 @@ func validateManifest(m Manifest, root string) error {
 			}
 			ids[id] = true
 			for _, res := range m.Resources {
-				if res.ID == id && ((r.Mode == "RESOURCE" && res.Kind != r.Kind) || (r.Mode == "EMBEDDED" && (res.Kind != "program" || res.Mode != "FILE"))) {
+				if res.ID == id && ((r.Mode == "RESOURCE" && res.Kind != r.Kind) || (r.Mode == "EMBEDDED" && (res.Kind != "program" || res.Mode != "FILE")) || (r.Mode == "COLOCATED" && (res.Kind != "data" || res.Mode != "DIRECTORY" || !res.Dedicated))) {
 					return failure("CAPACITY_ROLE_RESOURCE_KIND_MISMATCH")
 				}
 			}
@@ -243,6 +277,12 @@ func validateManifest(m Manifest, root string) error {
 			return failure("CAPACITY_EXCLUSION_EVIDENCE_INVALID")
 		}
 		excluded[e.Kind] = true
+		if e.Mode == "POLICY_OUTSIDE_CATALOG" {
+			if e.Path != "" {
+				return failure("CAPACITY_POLICY_EXCLUSION_PATH_REJECTED")
+			}
+			continue
+		}
 		if e.Mode == "NOT_INSTALLED" {
 			if e.Path != "" {
 				return failure("CAPACITY_UNUSED_EXCLUSION_PATH_REJECTED")

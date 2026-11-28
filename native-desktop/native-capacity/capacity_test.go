@@ -385,6 +385,241 @@ func TestReservedCopyCommitAndUnusedCancellation(t *testing.T) {
 	}
 }
 
+func TestKnownFinalEOFLargeCopyKeepsActualAllocationWithinOriginalTicket(t *testing.T) {
+	for _, size := range []int{65536, 65537, 15601152} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			f := newFixture(t, Options{})
+			body := bytes.Repeat([]byte("P"), size)
+			res, _, err := f.ledger.Reserve(context.Background(), planFor("large-native-payload.bin", body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = f.ledger.CopyNew(context.Background(), res.ID, bytes.NewReader(body)); err != nil {
+				t.Fatal(err)
+			}
+			file, err := os.Open(filepath.Join(f.data, "large-native-payload.bin"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			logical, allocated, err := fileFacts(file)
+			file.Close()
+			if err != nil || logical != uint64(size) || allocated > res.ReservedBytes {
+				t.Fatal("actual copy exceeds its unchanged ticket", logical, allocated, res.ReservedBytes, err)
+			}
+			if validReport(t, f.ledger).ActiveReservations != 0 {
+				t.Fatal("large copy did not reconcile")
+			}
+		})
+	}
+}
+
+func coLocatedDeclaration(t *testing.T) fixture {
+	t.Helper()
+	f := fixtureDeclaration(t)
+	e := f.manifest.Resources[1].Evidence
+	for i := range f.manifest.Roles {
+		r := &f.manifest.Roles[i]
+		if r.Kind == "data" || r.Kind == "cache" || r.Kind == "update" || r.Kind == "recovery" {
+			r.Mode = "COLOCATED"
+			r.Resources = []string{"state"}
+			r.Evidence = e
+		}
+	}
+	for i := range f.manifest.Exclusions {
+		f.manifest.Exclusions[i].Mode = "POLICY_OUTSIDE_CATALOG"
+		f.manifest.Exclusions[i].Path = ""
+	}
+	return f
+}
+
+func TestCoLocatedRolesShareOnePhysicalBudgetAndAuthorizePurposes(t *testing.T) {
+	f := coLocatedDeclaration(t)
+	l, err := Create(f.control, f.manifest, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := validReport(t, l)
+	states := 0
+	for _, u := range r.Resources {
+		if u.ID == "state" {
+			states++
+			if u.Files != 1 {
+				t.Fatal("shared data files miscounted")
+			}
+		}
+	}
+	if states != 1 {
+		t.Fatal("shared directory counted repeatedly")
+	}
+	if r.RetainedOldVersionBreakdownKnown {
+		t.Fatal("co-located backup bytes falsely classified separately")
+	}
+	body := []byte("shared physical resource")
+	var reservations []Reservation
+	for i, purpose := range []string{"DATA", "CACHE", "UPDATE_STAGING", "RECOVERY_BACKUP"} {
+		p := planFor(fmt.Sprintf("co-located-%d.bin", i), body)
+		p.Purpose = purpose
+		res, _, e := l.Reserve(context.Background(), p)
+		if e != nil {
+			t.Fatal(purpose, e)
+		}
+		reservations = append(reservations, res)
+	}
+	r = validReport(t, l)
+	if r.ActiveReservations != 4 || r.PlannedAdditionalBytes != uint64(len(body))*4 || r.ProjectedUpdatePeakBytes != r.StableChargedBytes+r.OutstandingReservedBytes {
+		t.Fatal("co-located reservation peak duplicated or missing")
+	}
+	for _, res := range reservations {
+		if _, err = l.CopyNew(context.Background(), res.ID, bytes.NewReader(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r = validReport(t, l)
+	if r.ActiveReservations != 0 {
+		t.Fatal("co-located copies retained tickets")
+	}
+	for _, role := range r.Roles {
+		if role.Mode == "COLOCATED" && role.IntegrityBasis != "SHARED_DATA_DIRECTORY_CAPACITY_ONLY_NOT_PROGRAM_HASH_ATTESTATION" {
+			t.Fatal("shared capacity claimed program attestation")
+		}
+	}
+}
+
+func TestCoLocatedPurposeRequiresExplicitRoleNotRootKind(t *testing.T) {
+	f := coLocatedDeclaration(t)
+	for i := range f.manifest.Roles {
+		r := &f.manifest.Roles[i]
+		if r.Kind == "data" || r.Kind == "cache" {
+			r.Mode = "NOT_USED_BY_BUILD"
+			r.Resources = nil
+		}
+	}
+	l, err := Create(f.control, f.manifest, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("role authorization")
+	for _, purpose := range []string{"DATA", "CACHE", "PROGRAM", "UNKNOWN"} {
+		p := planFor("unauthorized-"+purpose+".bin", body)
+		p.Purpose = purpose
+		_, _, err = l.Reserve(context.Background(), p)
+		reject(t, err)
+	}
+	p := planFor("explicit-update.bin", body)
+	p.Purpose = "UPDATE_STAGING"
+	res, _, err := l.Reserve(context.Background(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = l.CancelUnused(context.Background(), res.ID); err != nil {
+		t.Fatal(err)
+	}
+	if validReport(t, l).ActiveReservations != 0 {
+		t.Fatal("unauthorized purpose created ticket")
+	}
+}
+
+func TestCoLocatedDeclarationRejectsFileSharedRootAndMissingEvidence(t *testing.T) {
+	for _, which := range []string{"file", "not-dedicated", "wrong-kind", "missing-evidence", "policy-with-path"} {
+		t.Run(which, func(t *testing.T) {
+			f := coLocatedDeclaration(t)
+			switch which {
+			case "file":
+				for i := range f.manifest.Roles {
+					if f.manifest.Roles[i].Kind == "update" {
+						f.manifest.Roles[i].Resources = []string{"program"}
+					}
+				}
+			case "not-dedicated":
+				f.manifest.Resources[1].Dedicated = false
+			case "wrong-kind":
+				f.manifest.Resources[1].Kind = "update"
+			case "missing-evidence":
+				for i := range f.manifest.Roles {
+					if f.manifest.Roles[i].Kind == "update" {
+						f.manifest.Roles[i].Evidence = Evidence{}
+					}
+				}
+			case "policy-with-path":
+				f.manifest.Exclusions[0].Path = f.business
+			}
+			_, err := Create(f.control, f.manifest, Options{})
+			reject(t, err)
+			entries, _ := os.ReadDir(f.control)
+			if len(entries) != 0 {
+				t.Fatal("invalid co-location wrote metadata")
+			}
+		})
+	}
+}
+
+func TestPolicyExclusionDoesNotAssertAbsenceEnumerateOrLeakRoots(t *testing.T) {
+	f := coLocatedDeclaration(t)
+	claude := filepath.Join(f.base, "official-claude-present-but-not-enumerated")
+	if err := os.Mkdir(claude, 0700); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(claude, "UNREGISTERED-CLAUDE-STATE"), []byte("not installed status must not be inferred"))
+	l, err := Create(f.control, f.manifest, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := validReport(t, l)
+	if !r.PolicyOnlyExclusions || r.ExclusionPathsEnumerated || r.ExcludedResourceAbsenceVerified || r.FullDeploymentMeasured {
+		t.Fatal("policy exclusion incorrectly claimed discovery or absence")
+	}
+	if len(r.Exclusions) != 2 {
+		t.Fatal("missing exclusion scope")
+	}
+	for _, excluded := range r.Exclusions {
+		if excluded.Mode != "POLICY_OUTSIDE_CATALOG" || excluded.ExplicitPathDeclared {
+			t.Fatal("policy exclusion turned into explicit path or absence")
+		}
+	}
+	projection, _ := json.Marshal(r)
+	for _, private := range []string{f.base, f.control, f.program, f.business, claude, "UNREGISTERED-CLAUDE-STATE", "NOT_INSTALLED"} {
+		if bytes.Contains(projection, []byte(private)) {
+			t.Fatalf("policy projection leaks/asserts %q", private)
+		}
+	}
+	if b, e := os.ReadFile(filepath.Join(claude, "UNREGISTERED-CLAUDE-STATE")); e != nil || string(b) != "not installed status must not be inferred" {
+		t.Fatal("policy exclusion touched official data")
+	}
+}
+
+func TestCoLocatedProgramRoleIsCapacityOnlyAndDoesNotRelaxFileHash(t *testing.T) {
+	f := coLocatedDeclaration(t)
+	for i := range f.manifest.Roles {
+		r := &f.manifest.Roles[i]
+		if r.Kind == "program" {
+			r.Mode = "COLOCATED"
+			r.Resources = []string{"state"}
+			r.Evidence = f.manifest.Resources[1].Evidence
+		}
+	}
+	l, err := Create(f.control, f.manifest, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := validReport(t, l)
+	found := false
+	for _, role := range r.Roles {
+		if role.Kind == "program" {
+			found = true
+			if role.Mode != "COLOCATED" || role.IntegrityBasis != "SHARED_DATA_DIRECTORY_CAPACITY_ONLY_NOT_PROGRAM_HASH_ATTESTATION" {
+				t.Fatal("co-located program claimed integrity")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("program role absent")
+	}
+	mustWrite(t, f.program, []byte("registered immutable file hash changed"))
+	if r = l.Measure(context.Background()); r.CatalogComplete || r.Status != "UNKNOWN" {
+		t.Fatal("co-location relaxed immutable file hash check")
+	}
+}
+
 func TestUnsafeDeclarations(t *testing.T) {
 	tests := []struct {
 		name   string

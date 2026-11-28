@@ -46,6 +46,16 @@ PYTHONDONTWRITEBYTECODE=1 python3 native-devtools-gui-probe/run_gui_probe.py \
 - `uiDiagnostics` 仅新增固定控件计数、结构模式和动作状态；不输出实际标题、标签、AX 树或原始控制台。两个 nonce、白名单 origin、顶层、明确未登录路由、同一窗口确认和精确清理门槛保持不变。
 - 若本版 Chromium 没把 `console-messages` 映射到可辨识 AX 祖先，则明确 `DEVTOOLS_CONSOLE_OUTPUT_STRUCTURE_NOT_OBSERVED`；不改用任意文本搜索、剪贴板或宽泛祖先猜测。此时该公开 GUI 路径仍未验收，不继续增加快捷键或声称原生接入完成。
 
+## 渲染器辅助功能树的公开启用机制
+
+第三轮真实 CI 的新 owned 窗口内，固定 Chromium 控件计数均为零；此前 broker 没有设置 `AXManualAccessibility`。这只能提示可能缺少完整 renderer AX 树，不能据此认定该窗口就是 DevTools。
+
+本增量按 [Electron 官方辅助功能文档](https://www.electronjs.org/docs/latest/tutorial/accessibility#macos) 对已核验本轮 app PID 的 AX 应用对象查询原布尔和可设置性，原值必须确为 CFBoolean 且该属性可设置。原值未知/不可设置即固定失败，不猜成 false。原值已为 true 时不修改；否则仅请求该应用属性为 true 一次，等待有界 2.2 秒后记录固定读回分类，再继续原结构及双标记验收。不会切换 VoiceOver、`AXEnhancedUserInterface`、全局辅助功能或 TCC，也不增加启动参数、不改官方签名。
+
+[Chromium 文档](https://www.chromium.org/developers/design-documents/accessibility/#how-chrome-detects-the-presence-of-assistive-technology) 说明完整 AX 暴露按需启用；[Electron 实现](https://github.com/electron/electron/blob/main/shell/browser/mac/electron_application.mm) 还包含延迟启用及精确 AX mode 比较。因此 setter 返回成功或 getter 为 true/false 都不能代替 DevTools 结构、目标 renderer 或 nonce 读回证据。`uiDiagnostics` 分别记录可设置性、原值、请求、读回和恢复的固定状态，不输出任意 AX 内容。
+
+finally 在原 PID/启动身份仍相同时，恢复本轮修改前的已读布尔并复核读回；取消或阶段超时也执行这条有界恢复路径。恢复读回不一致就不能宣称成功；进程已结束只记录无存活进程态，不伪造已恢复。该布尔读回匹配不等于证明完整内部 AX mode 的所有位已还原，最终仍须精确清理本轮进程。本轮继续只读 Stage1，不改时区，也不扩大原生硬件/MCP/账号业务覆盖。启用后若结构仍不可识别，此候选仍未验收，不继续猜其他属性或快捷键。
+
 输出 schema `hongai.official-devtools-gui-probe.v1`。`settingsWritten`、`devToolsOpened`、`targetIdentified`、`metadataReadbackAccepted`、`cleanupVerified` 分开。成功状态仅 `READ_ONLY_RENDERER_METADATA_OBSERVED`；原生硬件/helper/MCP/账号业务/首次启动覆盖/完整环境始终 false。该阶段不做 Sensors/Protocol Monitor 时区覆盖，后续必须在真实只读接入成功后另行实现与验收，不能把 `restored=false` 解释成已完成复原。
 
 ## 纯测试
