@@ -25,6 +25,10 @@ static NSMutableDictionary *UIDiagnostics;
 static AXUIElementRef InitialMainWindow;
 static int ManualAXOriginal = -1;
 static BOOL ManualAXEnableAccepted;
+static NSString *ThumbnailDirectory;
+extern NSDictionary *HONGAICaptureOwnedWindowThumbnail(AXUIElementRef, AXUIElementRef, AXUIElementRef, NSString *, double,
+                                                       BOOL (^)(pid_t), BOOL (^)(void));
+extern NSDictionary *HONGAIThumbnailPolicyFixtures(void);
 
 static NSNumber *B(BOOL value) { return value ? @YES : @NO; }
 static double Now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -746,6 +750,13 @@ static int ProcessPolicyFixtures(void) {
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc == 2 && strcmp(argv[1], "--snapshot-policy-fixtures") == 0) return ProcessPolicyFixtures();
+        if (argc == 2 && strcmp(argv[1], "--thumbnail-policy-fixtures") == 0) {
+            if (!Env(@"GITHUB_ACTIONS", @"true") || !Env(@"RUNNER_OS", @"macOS") || !Env(@"RUNNER_ENVIRONMENT", @"github-hosted")) return 2;
+            NSDictionary *value = HONGAIThumbnailPolicyFixtures();
+            NSData *output = [NSJSONSerialization dataWithJSONObject:value options:0 error:NULL];
+            if (output) fwrite(output.bytes, 1, output.length, stdout);
+            fputc('\n', stdout); return [value[@"status"] isEqualToString:@"PASS"] ? 0 : 2;
+        }
         Report = [@{@"schema": @"hongai.official-devtools-gui-probe.v1", @"source": @"PUBLIC_BUILTIN_DEVTOOLS_GUI",
                     @"status": @"NOT_ACCEPTED", @"phase": @"PREFLIGHT", @"code": @"NOT_STARTED",
                     @"permissionsScope": @"CURRENT_GUI_BROKER_ONLY", @"permissionsCheckedHere": @NO,
@@ -762,12 +773,13 @@ int main(int argc, const char *argv[]) {
         UIDiagnostics = [NSMutableDictionary dictionary]; Report[@"uiDiagnostics"] = UIDiagnostics;
         NSString *errorCode = nil;
         @try {
-            if (argc != 6 || !Env(@"GITHUB_ACTIONS", @"true") || !Env(@"RUNNER_OS", @"macOS") ||
+            if ((argc != 6 && argc != 7) || !Env(@"GITHUB_ACTIONS", @"true") || !Env(@"RUNNER_OS", @"macOS") ||
                 !Env(@"RUNNER_ENVIRONMENT", @"github-hosted")) Fail(@"DISPOSABLE_GITHUB_MACOS_CI_REQUIRED");
             if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 15)
                 Fail(@"FIRST_GUI_TRIAL_MACOS15_REQUIRED");
             BundlePath = Canonical([NSString stringWithUTF8String:argv[1]]);
             ExecutablePath = Canonical([NSString stringWithUTF8String:argv[2]]);
+            if (argc == 7) ThumbnailDirectory = [NSString stringWithUTF8String:argv[6]];
             NSString *runID = [NSString stringWithUTF8String:argv[3]];
             NSString *nonceOne = [NSString stringWithUTF8String:argv[4]];
             NSString *nonceTwo = [NSString stringWithUTF8String:argv[5]];
@@ -894,7 +906,19 @@ int main(int argc, const char *argv[]) {
                         if (structure) break;
                         Pause(0.2);
                     }
-                    if (!structure) Fail(@"OWNED_NEW_WINDOW_WITHOUT_DEVTOOLS_STRUCTURE");
+                    if (!structure) {
+                        if (ThumbnailDirectory) {
+                            Report[@"windowThumbnailDiagnostic"] = HONGAICaptureOwnedWindowThumbnail(appAX, InitialMainWindow, window,
+                                ThumbnailDirectory, MIN(8.0, MAX(0.0, Deadline - Now())), ^BOOL(pid_t pid) {
+                                    return pid > 1 && Owned[@(pid)] && Same(Owned[@(pid)], Process(pid));
+                                }, ^BOOL(void) {
+                                    struct pollfd input = {STDIN_FILENO, POLLIN | POLLHUP, 0};
+                                    return Now() < Deadline && Same(Owned[@(RootPID)], Process(RootPID)) &&
+                                           !(poll(&input, 1, 0) > 0 && (input.revents & (POLLIN | POLLHUP)));
+                                });
+                        }
+                        Fail(@"OWNED_NEW_WINDOW_WITHOUT_DEVTOOLS_STRUCTURE"); // Diagnostic never changes Stage1 acceptance.
+                    }
                     InputApp = appAX; InputWindow = window; InputPrompt = NULL;
                     AXUIElementPerformAction(window, kAXRaiseAction);
                     AXUIElementSetAttributeValue(window, kAXMainAttribute, kCFBooleanTrue);

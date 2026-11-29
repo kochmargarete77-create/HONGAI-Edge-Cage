@@ -75,6 +75,14 @@ UI_ENUMS = {
     "manualAccessibilityRestoreStatus": UI_AX_STATUSES | {"NOT_CHANGED", "SKIPPED_ORIGINAL_UNKNOWN",
                                                           "OWNED_PROCESS_EXITED_NO_STATE", "OWNER_IDENTITY_CHANGED"},
 }
+THUMBNAIL_BOOLEAN_KEYS = {"permissionCheckedHere", "screenCaptureAccess", "captureRequested", "windowMappingVerified",
+                          "identityReverifiedBeforeWrite", "fullFramePersisted", "otherWindowsCaptured", "accountOrProfileRead", "changesStage1Acceptance"}
+THUMBNAIL_CODES = {"NOT_STARTED", "FRESH_GITHUB_CI_REQUIRED", "SCREEN_CAPTURE_PERMISSION_NOT_PRESENT", "DIAGNOSTIC_TIME_BUDGET_INVALID",
+                   "PRIVATE_NEW_OUTPUT_DIRECTORY_REQUIRED", "PRIVATE_OUTPUT_DIRECTORY_CHANGED", "UNIQUE_OWNED_AX_WINDOW_NOT_VERIFIED",
+                   "UNIQUE_CG_WINDOW_MAPPING_NOT_VERIFIED", "DIAGNOSTIC_TIMEOUT_OR_CANCELLED", "SINGLE_WINDOW_CAPTURE_METADATA_UNAVAILABLE",
+                   "SINGLE_SC_WINDOW_IDENTITY_NOT_VERIFIED", "SINGLE_WINDOW_FRAME_NOT_OBSERVED", "CROPPED_PNG_BOUND_OR_ENCODING_FAILED",
+                   "WINDOW_IDENTITY_CHANGED_BEFORE_PNG_WRITE", "EXCLUSIVE_PNG_WRITE_FAILED", "OWNED_TOP_STRIP_DIAGNOSTIC_WRITTEN",
+                   "OWNED_WINDOW_DIAGNOSTIC_UNAVAILABLE", "DIAGNOSTIC_NOT_TRIGGERED"}
 
 
 class ProbeError(Exception):
@@ -228,7 +236,7 @@ def parse_report(data, run_id):
         raise
     except Exception:
         fail("NATIVE_GUI_REPORT_INVALID_JSON")
-    if type(report) is not dict or set(report) - BOOLEAN_KEYS - TEXT_KEYS - {"uiDiagnostics"}:
+    if type(report) is not dict or set(report) - BOOLEAN_KEYS - TEXT_KEYS - {"uiDiagnostics", "windowThumbnailDiagnostic"}:
         fail("NATIVE_GUI_REPORT_UNKNOWN_FIELD")
     if (report.get("schema") != SCHEMA or report.get("source") != "PUBLIC_BUILTIN_DEVTOOLS_GUI" or
             report.get("permissionsScope") != "CURRENT_GUI_BROKER_ONLY" or report.get("runID") != run_id):
@@ -246,6 +254,8 @@ def parse_report(data, run_id):
         fail("NATIVE_GUI_SHORTCUT_NOT_DOCUMENTED_ENUM")
     ui = report.get("uiDiagnostics", {})
     validate_ui_diagnostics(ui)
+    if "windowThumbnailDiagnostic" in report:
+        validate_thumbnail_diagnostic(report["windowThumbnailDiagnostic"])
     if report["status"] == "READ_ONLY_RENDERER_METADATA_OBSERVED":
         for key in ("devToolsOpened", "targetIdentified", "metadataReadbackAccepted", "cleanupVerified",
                     "permissionsCheckedHere", "accessibilityTrusted", "postEventAccess", "consolePromptIdentified",
@@ -351,13 +361,138 @@ def parse_process_policy_fixtures(data):
     return value
 
 
+def parse_thumbnail_policy_fixtures(data):
+    if type(data) is not bytes or len(data) > 1024:
+        fail("NATIVE_THUMBNAIL_POLICY_FIXTURE_RECEIPT_INVALID")
+    def pairs(items):
+        value = {}
+        for key, item in items:
+            if key in value:
+                fail("NATIVE_THUMBNAIL_POLICY_FIXTURE_RECEIPT_INVALID")
+            value[key] = item
+        return value
+    try:
+        value = json.loads(data, object_pairs_hook=pairs)
+    except ProbeError:
+        raise
+    except Exception:
+        fail("NATIVE_THUMBNAIL_POLICY_FIXTURE_RECEIPT_INVALID")
+    expected = {"schema": "hongai.thumbnail-policy-fixtures.v1", "source": "SYNTHETIC_FIXED_FIXTURE",
+                "status": "PASS", "checks": 8, "realWindowCaptured": False}
+    if type(value) is not dict or value != expected or type(value.get("checks")) is not int or value.get("realWindowCaptured") is not False:
+        fail("NATIVE_THUMBNAIL_POLICY_FIXTURE_RECEIPT_INVALID")
+    return value
+
+
+def validate_thumbnail_diagnostic(value):
+    keys = THUMBNAIL_BOOLEAN_KEYS | {"schema", "status", "code", "scope", "pngWidth", "pngHeight", "pngBytes"}
+    if type(value) is not dict or set(value) != keys:
+        fail("WINDOW_THUMBNAIL_DIAGNOSTIC_FIELDS_INVALID")
+    if (value["schema"] != "hongai.owned-window-thumbnail.v1" or value["scope"] != "FRESH_CI_OWNED_SINGLE_WINDOW_TOP_STRIP" or
+            value["status"] not in {"NOT_CAPTURED", "CAPTURED_TOP_STRIP_ONLY"} or value["code"] not in THUMBNAIL_CODES):
+        fail("WINDOW_THUMBNAIL_DIAGNOSTIC_SCOPE_INVALID")
+    if any(type(value[key]) is not bool for key in THUMBNAIL_BOOLEAN_KEYS):
+        fail("WINDOW_THUMBNAIL_DIAGNOSTIC_BOOLEAN_INVALID")
+    if any(value[key] for key in ("fullFramePersisted", "otherWindowsCaptured", "accountOrProfileRead", "changesStage1Acceptance")):
+        fail("WINDOW_THUMBNAIL_DIAGNOSTIC_SCOPE_OVERCLAIM")
+    for key, maximum in (("pngWidth", 1024), ("pngHeight", 256), ("pngBytes", 512 * 1024)):
+        if type(value[key]) is not int or not 0 <= value[key] <= maximum:
+            fail("WINDOW_THUMBNAIL_DIAGNOSTIC_BOUND_INVALID")
+    if value["status"] == "CAPTURED_TOP_STRIP_ONLY":
+        if (value["code"] != "OWNED_TOP_STRIP_DIAGNOSTIC_WRITTEN" or any(value[key] is not True for key in
+                ("permissionCheckedHere", "screenCaptureAccess", "captureRequested", "windowMappingVerified", "identityReverifiedBeforeWrite")) or
+                min(value["pngWidth"], value["pngHeight"], value["pngBytes"]) < 1):
+            fail("WINDOW_THUMBNAIL_DIAGNOSTIC_EVIDENCE_INCOMPLETE")
+    elif value["code"] == "OWNED_TOP_STRIP_DIAGNOSTIC_WRITTEN" or any(value[key] for key in ("pngWidth", "pngHeight", "pngBytes")):
+        fail("WINDOW_THUMBNAIL_DIAGNOSTIC_EVIDENCE_INCOMPLETE")
+
+
+def validate_thumbnail_png_bytes(data, value):
+    validate_thumbnail_diagnostic(value)
+    if (type(data) is not bytes or value["status"] != "CAPTURED_TOP_STRIP_ONLY" or len(data) != value["pngBytes"] or
+            not 33 <= len(data) <= 512 * 1024 or not data.startswith(b"\x89PNG\r\n\x1a\n") or
+            data[8:12] != b"\x00\x00\x00\x0d" or data[12:16] != b"IHDR" or
+            int.from_bytes(data[16:20], "big") != value["pngWidth"] or int.from_bytes(data[20:24], "big") != value["pngHeight"]):
+        fail("WINDOW_THUMBNAIL_ARTIFACT_BYTES_INVALID")
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_private_thumbnail_file(file, maximum):
+    descriptor = os.open(file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(descriptor, "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(metadata.st_mode) or not 1 <= metadata.st_size <= maximum or metadata.st_uid != os.getuid() or
+                stat.S_IMODE(metadata.st_mode) != 0o600):
+            fail("WINDOW_THUMBNAIL_ARTIFACT_NOT_PRIVATE_REGULAR_FILE")
+        data = stream.read(maximum + 1)
+        after = os.fstat(stream.fileno())
+        if (len(data) != metadata.st_size or not os.path.samestat(metadata, after) or metadata.st_size != after.st_size or
+                metadata.st_mtime_ns != after.st_mtime_ns):
+            fail("WINDOW_THUMBNAIL_ARTIFACT_BYTES_INVALID")
+    return data
+
+
+def write_private_new_file(file, data):
+    descriptor = os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(data); stream.flush(); os.fsync(stream.fileno())
+
+
+def save_thumbnail_receipt(directory, report):
+    value = report.get("windowThumbnailDiagnostic")
+    if value is None:
+        value = {key: False for key in THUMBNAIL_BOOLEAN_KEYS}
+        value.update(schema="hongai.owned-window-thumbnail.v1", status="NOT_CAPTURED", code="DIAGNOSTIC_NOT_TRIGGERED",
+                     scope="FRESH_CI_OWNED_SINGLE_WINDOW_TOP_STRIP", pngWidth=0, pngHeight=0, pngBytes=0)
+    validate_thumbnail_diagnostic(value)
+    digest = None
+    if value["status"] == "CAPTURED_TOP_STRIP_ONLY":
+        data = read_private_thumbnail_file(directory / "owned-window-thumbnail.png", 512 * 1024)
+        digest = validate_thumbnail_png_bytes(data, value)
+    receipt = {"schema": "hongai.window-thumbnail-artifact.v1", "stage1Status": report["status"], "stage1Code": report["code"],
+               "diagnostic": value, "file": "owned-window-thumbnail.png" if digest else None, "pngSha256": digest}
+    data = (json.dumps(receipt, separators=(",", ":")) + "\n").encode()
+    if len(data) > 4096:
+        fail("WINDOW_THUMBNAIL_RECEIPT_LIMIT")
+    write_private_new_file(directory / "thumbnail-diagnostic.json", data)
+    return receipt
+
+
+def export_thumbnail_artifacts(directory, destination):
+    """Copies only the validated fixed receipt and cropped PNG, never a directory tree."""
+    raw = read_private_thumbnail_file(directory / "thumbnail-diagnostic.json", 4096)
+    try:
+        receipt = json.loads(raw)
+    except Exception:
+        fail("WINDOW_THUMBNAIL_RECEIPT_INVALID")
+    if (type(receipt) is not dict or set(receipt) != {"schema", "stage1Status", "stage1Code", "diagnostic", "file", "pngSha256"} or
+            receipt["schema"] != "hongai.window-thumbnail-artifact.v1" or receipt["stage1Status"] not in {"NOT_ACCEPTED", "READ_ONLY_RENDERER_METADATA_OBSERVED"} or
+            type(receipt["stage1Code"]) is not str or not re.fullmatch(r"[A-Z0-9_]{1,100}", receipt["stage1Code"])):
+        fail("WINDOW_THUMBNAIL_RECEIPT_INVALID")
+    diagnostic = receipt["diagnostic"]; validate_thumbnail_diagnostic(diagnostic)
+    png = None
+    if diagnostic["status"] == "CAPTURED_TOP_STRIP_ONLY":
+        if receipt["file"] != "owned-window-thumbnail.png":
+            fail("WINDOW_THUMBNAIL_RECEIPT_INVALID")
+        png = read_private_thumbnail_file(directory / "owned-window-thumbnail.png", 512 * 1024)
+        if validate_thumbnail_png_bytes(png, diagnostic) != receipt["pngSha256"]:
+            fail("WINDOW_THUMBNAIL_RECEIPT_INVALID")
+    elif receipt["file"] is not None or receipt["pngSha256"] is not None:
+        fail("WINDOW_THUMBNAIL_RECEIPT_INVALID")
+    if png is not None:
+        write_private_new_file(destination / "owned-window-thumbnail.png", png)
+    write_private_new_file(destination / "window-thumbnail-diagnostic.json", raw)
+    return receipt
+
+
 def compile_broker(session, home):
     source = Path(__file__).resolve().with_name("gui_probe.m")
-    if not source.is_file() or source.is_symlink():
+    thumbnail_source = source.with_name("window_thumbnail.m")
+    if not source.is_file() or source.is_symlink() or not thumbnail_source.is_file() or thumbnail_source.is_symlink():
         fail("TRUSTED_GUI_PROBE_SOURCE_REQUIRED")
     binary = session / "gui-probe"
     environment = {**os.environ, "TMPDIR": str(session / "temp") + "/", "HOME": str(home)}
-    for command in (("/usr/bin/clang", "-fobjc-arc", "-fno-modules", "-framework", "AppKit", "-framework", "ApplicationServices", "-framework", "CoreGraphics", "-lproc", str(source), "-o", str(binary)),
+    for command in (("/usr/bin/clang", "-fobjc-arc", "-fno-modules", "-framework", "AppKit", "-framework", "ApplicationServices", "-framework", "CoreGraphics", "-framework", "ScreenCaptureKit", "-framework", "ImageIO", "-lproc", str(source), str(thumbnail_source), "-o", str(binary)),
                     ("/usr/bin/codesign", "--sign", "-", "--timestamp=none", str(binary)),
                     ("/usr/bin/codesign", "--verify", "--strict", str(binary))):
         # Only our fixed compiler/signing commands run here. Their bounded
@@ -394,7 +529,7 @@ def read_bounded_report(stream):
     return bytes(output)
 
 
-def run(app_path, archive_path, session_path):
+def run(app_path, archive_path, session_path, *, diagnostic_window_thumbnail=False):
     require_ci(os.environ, sys.platform)
     capability = load_capability()
     home = Path.home().resolve(strict=True)
@@ -402,11 +537,18 @@ def run(app_path, archive_path, session_path):
     app, executable = verify_source(app_path, archive_path, capability)
     session = new_session(session_path, os.environ["RUNNER_TEMP"])
     binary = compile_broker(session, home)
+    thumbnail_directory = None
+    if diagnostic_window_thumbnail:
+        thumbnail_directory = session / "thumbnail"
+        thumbnail_directory.mkdir(mode=0o700)
     profile = write_fresh_settings(home)
     if {entry.name for entry in profile.iterdir()} != {"developer_settings.json"}:
         fail("UNEXPECTED_DEFAULT_PROFILE_STATE_BEFORE_LAUNCH")
     run_id, one, two = secrets.token_hex(16), secrets.token_hex(16), secrets.token_hex(16)
-    process = subprocess.Popen((str(binary), str(app), str(executable), run_id, one, two),
+    command = (str(binary), str(app), str(executable), run_id, one, two)
+    if thumbnail_directory is not None:
+        command += (str(thumbnail_directory),)
+    process = subprocess.Popen(command,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                cwd=session, env={**os.environ, "TMPDIR": str(session / "temp") + "/"}, shell=False)
     try:
@@ -438,6 +580,13 @@ def run(app_path, archive_path, session_path):
         report["stage"] = "STAGE1_READ_ONLY_NO_OVERRIDE"
         if process.returncode != 0 and report["status"] == "READ_ONLY_RENDERER_METADATA_OBSERVED":
             fail("GUI_BROKER_EXIT_STATUS_CONFLICT")
+        if thumbnail_directory is not None:
+            try:
+                save_thumbnail_receipt(thumbnail_directory, report)
+            except ProbeError as error:
+                report["windowThumbnailExportCode"] = error.code
+            except Exception:
+                report["windowThumbnailExportCode"] = "WINDOW_THUMBNAIL_RECEIPT_UNAVAILABLE"
         return report
     finally:
         process.stdin.close()
@@ -449,9 +598,10 @@ def main(argv=None):
     parser.add_argument("--app", required=True)
     parser.add_argument("--archive", required=True)
     parser.add_argument("--session", required=True)
+    parser.add_argument("--diagnostic-window-thumbnail", action="store_true", help="Fresh CI only: optional owned-window top strip after structural failure")
     arguments = parser.parse_args(argv)
     try:
-        report = run(arguments.app, arguments.archive, arguments.session)
+        report = run(arguments.app, arguments.archive, arguments.session, diagnostic_window_thumbnail=arguments.diagnostic_window_thumbnail)
     except ProbeError as error:
         report = {"schema": SCHEMA, "source": "PUBLIC_BUILTIN_DEVTOOLS_GUI", "status": "NOT_ACCEPTED",
                   "phase": "PREPARATION_OR_PROTOCOL", "code": error.code, "fullEnvironmentAccepted": False,

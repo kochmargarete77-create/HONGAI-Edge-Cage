@@ -66,6 +66,27 @@ finally 在原 PID/启动身份仍相同时，恢复本轮修改前的已读布�
 - `uiDiagnostics` 仅新增 `processSnapshotMode` 和两个计数；计数超出本协议上限时为 null，不导出 PID、父关系、执行路径或其他程序名。
 - 同一 `.m` 文件提供 `--snapshot-policy-fixtures`：只处理合成字典，不读取真实进程、不启动 app，不用 AX/TCC。CI 先编译该文件运行12项 native 合成检查，再进行官方 app 实验。检查涵盖10000个无关进程不进入精读候选、子树、PID复用、旧时间戳、孤儿/重挂父关系、循环、bundle前缀边界、外部子进程不adopt、精确身份变化拒绝和候选上限。其独立 receipt 永远标 `SYNTHETIC_FIXED_FIXTURE`，不冒充真实进程验证。
 
+## 显式可选的单窗顶部条带诊断
+
+仅在一次性、全新且未登录的同一 GitHub macOS15 ARM CI 用户中，以下可选参数允许调查“唯一新窗口已出现，但无法归属 DevTools”的实际窗口形态。默认不截图，不可用于本机或客户已有资料。
+
+```sh
+python3 run_gui_probe.py --app "$HONGAI_OFFICIAL_CI_APP" \
+  --archive "$HONGAI_OFFICIAL_CI_ARCHIVE" --session "$RUNNER_TEMP/new-unique-session" \
+  --diagnostic-window-thumbnail > official-gui-stage1.json
+```
+
+新增源文件为 `window_thumbnail.m` 和 `test_thumbnail_protocol.py`，没有新头文件。编译原 `gui_probe.m` 时同时链接该 `.m`、`ScreenCaptureKit` 和 `ImageIO`；原有 `.m/.py` 导出白名单即可覆盖。`gui-ci.yml` 已补实际链接和独立合成像素测试步骤。
+
+1. 截图只发生在原强结构检查失败后、仍存在唯一新 owned AX 窗口时。该同一 broker 再查 `CGPreflightScreenCaptureAccess`，缺权限只记录固定失败，不调用 Request API、不请求授权、不修改 TCC。原官方包验签、原始档案 SHA、fresh profile 存在性检查、正常启动和精确进程归属前置保持。
+2. 仅取目标 AX 窗口 PID、位置和尺寸，按 point 坐标与唯一 onscreen/layer0 CGWindow PID/边界匹配，再核同一 `SCWindow` 的窗口 ID、PID、frame。获取图像前和 PNG 写入前再次核对 PID/启动时刻/精确执行路径、唯一 AX 新窗口、CGWindowID 与同一几何；有歧义、窗口消失或位置变化即不落盘。不读取窗口原始标题，也不读取其他应用名。
+3. 使用 Apple 公开的 [desktopIndependentWindow 过滤器](https://developer.apple.com/documentation/screencapturekit/sccontentfilter/init(desktopindependentwindow:)) 与 [SCScreenshotManager](https://developer.apple.com/documentation/screencapturekit/scscreenshotmanager) 只取指定单窗；不调用显示器/全屏/屏幕矩形捕获。禁 cursor、音频和子窗口包含，忽略阴影。窗口映射、共享内容与图像回调合计最多8秒，并响应取消/应用身份改变。
+4. [Apple 明确指出 `sourceRect` 对单窗捕获无效](https://developer.apple.com/documentation/screencapturekit/scstreamconfiguration/sourcerect)。因此完整**单窗临时帧**只请求/接受≤1024×768像素并仅留内存；随后先裁出其顶部三分之一且最多256行，才进行 PNG 编码。不保存完整帧，短窗口也不全幅保存。PNG最多1024×256、512KiB，且不携带来源路径或原始图像元数据。此范围仅获授权的无账号 CI 研发形态诊断，不读取 profile、Cookie、剪贴板或网络正文；不得将其扩展到真实已登录客户窗口。
+5. 只在本轮新私有 `session/thumbnail/` 中以 O_EXCL/O_NOFOLLOW、0600 创建固定 `owned-window-thumbnail.png`。独立 `thumbnail-diagnostic.json` 保留原 Stage1 状态/失败码、固定诊断元数据和裁剪 PNG SHA256。导出再验证普通私有文件、字节上限、PNG signature/IHDR实际尺寸与 SHA，随后只复制两个固定文件；不递归归档 session/profile。
+6. `gui-ci.yml` 单列输出 `dist/window-thumbnail-diagnostic.json` 与 `dist/owned-window-thumbnail.png`（仅在真实生成并复核后）。原 `official-gui-stage1.json` 中的 `windowThumbnailDiagnostic` 仅为研究诊断。捕获成功、像素或标题条**均不能**把 `devToolsOpened`、`targetIdentified`、`metadataReadbackAccepted` 或原生/完整环境覆盖改成通过；原失败码继续为 `OWNED_NEW_WINDOW_WITHOUT_DEVTOOLS_STRUCTURE`。诊断导出自身失败也不覆盖原 Stage1 结论。
+
+`--thumbnail-policy-fixtures` 在原生 CI 编译的同一自有 broker 中运行8项合成测试，不读取真实窗口或进程、不截图。它验证 point/像素分离、异常/重复几何拒绝、画幅限制和 PNG 编码；红色顶部/蓝色底部固定像素图经同一裁剪与 PNG 解码后必须只剩红色，证明保存的是顶部。其 receipt 固定 `SYNTHETIC_FIXED_FIXTURE/realWindowCaptured=false`，不能作为官方窗口诊断证据。
+
 输出 schema `hongai.official-devtools-gui-probe.v1`。`settingsWritten`、`devToolsOpened`、`targetIdentified`、`metadataReadbackAccepted`、`cleanupVerified` 分开。成功状态仅 `READ_ONLY_RENDERER_METADATA_OBSERVED`；原生硬件/helper/MCP/账号业务/首次启动覆盖/完整环境始终 false。该阶段不做 Sensors/Protocol Monitor 时区覆盖，后续必须在真实只读接入成功后另行实现与验收，不能把 `restored=false` 解释成已完成复原。
 
 ## 纯测试

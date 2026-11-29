@@ -24,12 +24,14 @@ jobs:
           mkdir -p dist
           fixture_dir="$(mktemp -d "$RUNNER_TEMP/hongai-process-policy-fixture-XXXXXX")"
           export TMPDIR="$fixture_dir/"
-          if ! /usr/bin/clang -fobjc-arc -fno-modules -framework AppKit -framework ApplicationServices -framework CoreGraphics -lproc gui_probe.m -o "$fixture_dir/process-policy-fixture" >"$fixture_dir/build.log" 2>&1; then
+          if ! /usr/bin/clang -fobjc-arc -fno-modules -framework AppKit -framework ApplicationServices -framework CoreGraphics -framework ScreenCaptureKit -framework ImageIO -lproc gui_probe.m window_thumbnail.m -o "$fixture_dir/process-policy-fixture" >"$fixture_dir/build.log" 2>&1; then
             head -c 16384 "$fixture_dir/build.log" >&2
             exit 1
           fi
           "$fixture_dir/process-policy-fixture" --snapshot-policy-fixtures >dist/gui-process-policy-fixtures.json
           python3 -c 'from pathlib import Path; from run_gui_probe import parse_process_policy_fixtures; parse_process_policy_fixtures(Path("dist/gui-process-policy-fixtures.json").read_bytes())'
+          "$fixture_dir/process-policy-fixture" --thumbnail-policy-fixtures >dist/gui-thumbnail-policy-fixtures.json
+          python3 -c 'from pathlib import Path; from run_gui_probe import parse_thumbnail_policy_fixtures; parse_thumbnail_policy_fixtures(Path("dist/gui-thumbnail-policy-fixtures.json").read_bytes())'
       - name: Use normal signed official client and current broker permissions
         shell: bash
         run: |
@@ -43,7 +45,14 @@ jobs:
           expanded="$(mktemp -d "$official/expanded-XXXXXX")"
           ditto -x -k "$official/Claude.zip" "$expanded"
           session="$RUNNER_TEMP/hongai-devtools-gui-session-$GITHUB_RUN_ID"
-          python3 run_gui_probe.py --app "$expanded/Claude.app" --archive "$official/Claude.zip" --session "$session" >dist/official-gui-stage1.json
+          set +e
+          python3 run_gui_probe.py --app "$expanded/Claude.app" --archive "$official/Claude.zip" --session "$session" --diagnostic-window-thumbnail >dist/official-gui-stage1.json
+          probe_status=$?
+          set -e
+          if [ -f "$session/thumbnail/thumbnail-diagnostic.json" ]; then
+            python3 -c 'import sys; from pathlib import Path; from run_gui_probe import export_thumbnail_artifacts; export_thumbnail_artifacts(Path(sys.argv[1]),Path("dist"))' "$session/thumbnail"
+          fi
+          exit "$probe_status"
       - name: Upload bounded metadata only
         uses: actions/upload-artifact@v4
         if: always()
@@ -52,3 +61,4 @@ jobs:
           path: |
             native-desktop/environment-devtools-gui-probe/dist/*.json
             native-desktop/environment-devtools-gui-probe/dist/*tests.txt
+            native-desktop/environment-devtools-gui-probe/dist/owned-window-thumbnail.png
