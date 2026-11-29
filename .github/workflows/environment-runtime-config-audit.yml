@@ -1,0 +1,41 @@
+name: Signed factory Desktop runtime configuration literal audit
+on:
+  push:
+    branches: [native-desktop-development]
+    paths: ['native-desktop/environment-runtime-config-audit/**', '.github/workflows/environment-runtime-config-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  static-config:
+    runs-on: macos-15
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: native-desktop/environment-runtime-config-audit
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Inspect original signed factory ASAR without running or exporting its code
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TMPDIR="$RUNNER_TEMP/hongai-runtime-config-tmp/"
+          mkdir -p "$TMPDIR" dist
+          python3 -m unittest discover -s . -p 'test_*.py' -v >dist/parser-tests.txt 2>&1
+          official="$(mktemp -d "$RUNNER_TEMP/hongai-runtime-config-XXXXXX")"
+          python3 ../environment-capabilities/fetch_official.py --platform mac --directory "$official" >dist/official-source.json
+          python3 -c 'import hashlib,sys; expected="800806556cacece6bdacbb9f3aef1849a9ed8d6fc2ee0eb2ed881a098d094eab"; assert hashlib.file_digest(open(sys.argv[1],"rb"),"sha256").hexdigest()==expected,"MATCHED_OFFICIAL_PACKAGE_REQUIRED"' "$official/Claude.zip"
+          python3 ../environment-capabilities/validate_mac_archive.py "$official/Claude.zip" >dist/archive-preflight.json
+          expanded="$(mktemp -d "$official/expanded-XXXXXX")"
+          ditto -x -k "$official/Claude.zip" "$expanded"
+          python3 audit_asar_config.py --app "$expanded/Claude.app" >dist/static-config-literals.json
+      - name: Upload bounded metadata, no vendor code or profiles
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: official-runtime-config-macos-15
+          path: |
+            native-desktop/environment-runtime-config-audit/dist/*.json
+            native-desktop/environment-runtime-config-audit/dist/*tests.txt
