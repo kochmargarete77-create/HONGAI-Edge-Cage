@@ -5,12 +5,18 @@
 // child, so opening the .app again launches a fresh entry that can reuse it.
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        NSMutableArray<NSString *> *arguments = [NSMutableArray arrayWithObjects:@"environment", @"open", nil];
+        // Daily entry reuses saved configuration. `use` opens the workbench
+        // itself when first setup or a prerequisite check is incomplete.
+        NSMutableArray<NSString *> *arguments = [NSMutableArray arrayWithObjects:@"environment", @"use", nil];
         BOOL quiet = NO;
         for (int i = 1; i < argc; i++) {
             NSString *value = [NSString stringWithUTF8String:argv[i]];
+            if (!value) return 2;
             if ([value hasPrefix:@"-psn_"]) continue;
-            if ([value isEqualToString:@"--no-browser"]) {
+            if ([value isEqualToString:@"--management"]) {
+                // Explicit management entry never requests official activation.
+                arguments[1] = @"open";
+            } else if ([value isEqualToString:@"--no-browser"]) {
                 quiet = YES;
                 [arguments addObject:value];
             } else if ([value isEqualToString:@"--root"] || [value isEqualToString:@"--minutes"]) {

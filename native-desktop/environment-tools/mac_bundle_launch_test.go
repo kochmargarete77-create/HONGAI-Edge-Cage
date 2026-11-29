@@ -11,10 +11,95 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"testing"
 	"time"
 )
+
+// Exercise the actual compiled Cocoa argument forwarding against a self-owned
+// shell worker. No official app or Go environment-use path is executed here.
+func assertMacNativeLauncherArguments(t *testing.T, installedApp string) {
+	t.Helper()
+	launcher := filepath.Join(installedApp, "Contents", "MacOS", "hongai-workbench-launcher")
+	launcherBytes, err := os.ReadFile(launcher)
+	if err != nil || len(launcherBytes) == 0 {
+		t.Fatal("compiled native launcher is required")
+	}
+	for _, fixture := range []struct {
+		name    string
+		args    []string
+		want    []string
+		rejects bool
+	}{
+		{name: "daily-default", want: []string{"environment", "use"}},
+		{name: "explicit-management", args: []string{"--management"}, want: []string{"environment", "open"}},
+		{name: "daily-private-path-and-options", args: []string{"--root", "/fixture/客户 '资料 100%/Data", "--no-browser", "--minutes", "2"}, want: []string{"environment", "use", "--root", "/fixture/客户 '资料 100%/Data", "--no-browser", "--minutes", "2"}},
+		{name: "management-options", args: []string{"--root", "/fixture/management", "--management", "--no-browser", "--minutes", "3"}, want: []string{"environment", "open", "--root", "/fixture/management", "--no-browser", "--minutes", "3"}},
+		{name: "launch-services-argument", args: []string{"-psn_0_12345", "--management"}, want: []string{"environment", "open"}},
+		{name: "unknown-argument-rejected", args: []string{"--not-supported"}, rejects: true},
+		{name: "missing-root-rejected", args: []string{"--root"}, rejects: true},
+		{name: "missing-minutes-rejected", args: []string{"--minutes"}, rejects: true},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			base := testDirectory(t)
+			app := filepath.Join(base, "Own Launcher Fixture.app")
+			macOS := filepath.Join(app, "Contents", "MacOS")
+			if err := os.MkdirAll(macOS, 0700); err != nil {
+				t.Fatal(err)
+			}
+			info := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>hongai-workbench-launcher</string><key>CFBundleIdentifier</key><string>com.hongai.fixture.launcher</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`
+			if err := os.WriteFile(filepath.Join(app, "Contents", "Info.plist"), []byte(info), 0600); err != nil {
+				t.Fatal(err)
+			}
+			entry := filepath.Join(macOS, "hongai-workbench-launcher")
+			if err := os.WriteFile(entry, launcherBytes, 0700); err != nil {
+				t.Fatal(err)
+			}
+			capture := filepath.Join(base, "own-worker-arguments")
+			ready := filepath.Join(base, "own-worker-complete")
+			worker := "#!/bin/sh\nset -eu\nprintf '%s\\000' \"$@\" > " + shellQuote(capture) + "\nprintf 'READY' > " + shellQuote(ready) + "\n"
+			if err := os.WriteFile(filepath.Join(macOS, "hongai-environment"), []byte(worker), 0700); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			err := exec.CommandContext(ctx, entry, fixture.args...).Run()
+			if fixture.rejects {
+				if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 2 {
+					t.Fatal("invalid argument did not fail before worker launch")
+				}
+				if _, err := os.Lstat(capture); !os.IsNotExist(err) {
+					t.Fatal("rejected argument still ran the worker")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal("native launcher did not start the own fixture worker")
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if complete, err := os.ReadFile(ready); err != nil || string(complete) != "READY" {
+					time.Sleep(20 * time.Millisecond)
+					continue
+				}
+				captured, err := os.ReadFile(capture)
+				if err == nil && len(captured) > 0 && captured[len(captured)-1] == 0 {
+					var actual []string
+					for _, arg := range bytes.Split(captured[:len(captured)-1], []byte{0}) {
+						actual = append(actual, string(arg))
+					}
+					if !reflect.DeepEqual(actual, fixture.want) {
+						t.Fatal("compiled native launcher forwarded the wrong operation or options")
+					}
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			t.Fatal("own fixture worker did not record its arguments")
+		})
+	}
+}
 
 func TestMacBundleLaunchServicesReopenAndRealCoherence(t *testing.T) {
 	app := os.Getenv("HONGAI_MAC_TEST_APP")
@@ -24,6 +109,7 @@ func TestMacBundleLaunchServicesReopenAndRealCoherence(t *testing.T) {
 	if !filepath.IsAbs(app) {
 		t.Fatal("absolute built app required")
 	}
+	assertMacNativeLauncherArguments(t, app)
 	root := filepath.Join(testDirectory(t), "native-app-session")
 	t.Cleanup(func() {
 		_ = exec.Command("/usr/bin/security", "delete-generic-password", "-a", keychainTestAccount(root), "-s", "com.hongai.environment.mcp-privacy").Run()
@@ -139,7 +225,7 @@ func TestMacBundleLaunchServicesReopenAndRealCoherence(t *testing.T) {
 		t.Fatal("reopened app did not preserve history correctly")
 	}
 	stop(third)
-	evidence := map[string]any{"scope": "NATIVE_MAC_LAUNCH_SERVICES_AND_OWN_WORKBENCH_ONLY", "architecture": runtime.GOARCH, "firstOpen": true, "secondOpenReusesWorker": true, "realCoherenceSaved": true, "closeReopenRestoresAsHistory": true, "officialClaudeLaunched": false, "customerAuthenticationRead": false, "hostNetworkChanged": false, "fullEnvironmentAccepted": false}
+	evidence := map[string]any{"scope": "NATIVE_MAC_LAUNCH_SERVICES_AND_OWN_WORKBENCH_ONLY", "architecture": runtime.GOARCH, "compiledLauncherArgumentCases": 8, "defaultLauncherCommand": "environment use", "explicitManagementCommand": "environment open", "launcherFixtureWorkerOnly": true, "firstOpen": true, "secondOpenReusesWorker": true, "realCoherenceSaved": true, "closeReopenRestoresAsHistory": true, "officialClaudeLaunched": false, "customerAuthenticationRead": false, "configuredAccountWorkflowAccepted": false, "hostNetworkChanged": false, "fullEnvironmentAccepted": false}
 	if path := os.Getenv("HONGAI_MAC_LAUNCH_EVIDENCE"); path != "" {
 		data, _ := json.MarshalIndent(evidence, "", "  ")
 		if os.WriteFile(path, data, 0600) != nil {

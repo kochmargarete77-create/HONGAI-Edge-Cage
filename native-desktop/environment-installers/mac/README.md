@@ -4,7 +4,7 @@
 
 系统偏移读取真实系统 TZif，用户区域格式读取 AppleLocale，失败保留未知。Keychain 查找只有确认条目不存在才允许新建；锁定、拒绝、取消不会重建密钥或清理旧密文。
 
-新版 `.app` 使用短命 Cocoa 启动器与独立 Go 工作进程。普通二次双击由新入口复用原工作台；打开管理工作台不会自动启动 Claude。构建额外要求 `--launcher` 与独立可信 `--launcher-sha256`，两种架构及最低系统版本均需核对。客户无需 Python、Go、Xcode、辅助功能、屏幕录制或网络扩展。
+新版 `.app` 使用短命 Cocoa 启动器与独立 Go 工作进程。普通双击走日常入口：首次未配置或检查未通过时进入工作台，已配置且通过检查时请求正常激活官方 Claude。明确管理入口可使用 `open -a "/Applications/HONG AI Environment.app" --args --management`，仅复用或打开管理工作台。构建额外要求 `--launcher` 与独立可信 `--launcher-sha256`，两种架构及最低系统版本均需核对。客户无需 Python、Go、Xcode、辅助功能、屏幕录制或网络扩展。
 
 原生 CI 将分别验证普通 LaunchServices 第一次/第二次打开、同一工作进程复用、无代理参数真实采样、保存、关闭重开和历史标记。运行器原生测试不能替代客户实际登录、Gatekeeper 审批或 Developer ID 公证；发行资源仍单独登记。使用 `.pkg` 或 `.app.zip` 二选一，不关闭系统安全设置。
 
