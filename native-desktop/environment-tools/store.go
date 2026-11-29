@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"os/user"
 	"path/filepath"
 	"runtime"
@@ -221,9 +220,13 @@ func commandBinding(node map[string]any, policy Policy) (Binding, error) {
 	if !ok || command == "" {
 		return Binding{}, errors.New("SELECTED_SERVER_IS_NOT_LOCAL_STDIO")
 	}
-	program, e := exec.LookPath(command)
+	env, e := selectedUpstreamEnvironment(node, runtime.GOOS == "windows")
 	if e != nil {
-		return Binding{}, errors.New("UPSTREAM_EXECUTABLE_MISSING")
+		return Binding{}, e
+	}
+	program, e := lookupSelectedUpstream(command, env)
+	if e != nil {
+		return Binding{}, e
 	}
 	program, e = filepath.Abs(program)
 	if e != nil {
@@ -266,32 +269,9 @@ func commandBinding(node map[string]any, policy Policy) (Binding, error) {
 		program = nodeExe
 		args = append([]string{script}, args...)
 	}
-	if _, e = realPath(program, false); e != nil {
+	program, e = resolveSelectedUpstream(program)
+	if e != nil {
 		return Binding{}, e
-	}
-	env := map[string]string{}
-	if raw, ok := node["env"]; ok {
-		m, ok := raw.(map[string]any)
-		if !ok {
-			return Binding{}, errors.New("UPSTREAM_ENVIRONMENT_INVALID")
-		}
-		for k, v := range m {
-			s, ok := v.(string)
-			if !ok || k == "" || strings.ContainsAny(k, "=\x00") || strings.ContainsRune(s, 0) {
-				return Binding{}, errors.New("UPSTREAM_ENVIRONMENT_INVALID")
-			}
-			env[k] = s
-		}
-		if runtime.GOOS == "windows" {
-			seen := map[string]bool{}
-			for key := range env {
-				folded := strings.ToUpper(key)
-				if seen[folded] {
-					return Binding{}, errors.New("UPSTREAM_ENVIRONMENT_CASE_COLLISION")
-				}
-				seen[folded] = true
-			}
-		}
 	}
 	return Binding{Version: 1, Program: program, Args: args, Env: env, Policy: policy}, nil
 }

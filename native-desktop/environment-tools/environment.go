@@ -331,19 +331,23 @@ func probeEnvironmentProxy(ctx context.Context, s EnvironmentSettings) (ProxyObs
 		return r, e
 	}
 	u, _ := url.Parse(s.ProxyURL)
-	transport := &http.Transport{Proxy: http.ProxyURL(u), DialContext: (&net.Dialer{Timeout: 4 * time.Second}).DialContext, TLSHandshakeTimeout: 6 * time.Second, DisableKeepAlives: true, MaxResponseHeaderBytes: 16384}
+	transport := environmentProbeTransport(u)
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("PROBE_REDIRECT_REJECTED") }}
 	for n := 0; n < 3; n++ {
 		req, _ := http.NewRequestWithContext(ctx, "GET", "https://www.cloudflare.com/cdn-cgi/trace", nil)
 		resp, e := client.Do(req)
 		if e != nil {
-			r.Status = "PROXY_OR_TRACE_UNAVAILABLE"
+			r.Status = environmentProbeErrorCode(e)
 			return r, nil
 		}
 		b, e := io.ReadAll(io.LimitReader(resp.Body, 32769))
 		resp.Body.Close()
-		if e != nil || len(b) > 32768 || resp.StatusCode != 200 {
+		if e != nil {
+			r.Status = environmentProbeErrorCode(e)
+			return r, nil
+		}
+		if len(b) > 32768 || resp.StatusCode != 200 {
 			r.Status = "TRACE_RESPONSE_NOT_ACCEPTED"
 			return r, nil
 		}

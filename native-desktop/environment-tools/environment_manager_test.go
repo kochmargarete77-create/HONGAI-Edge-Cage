@@ -274,7 +274,7 @@ func TestEnvironmentProbeUsesExplicitProxyWithoutDirectFallback(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if calls.Load() != 1 || r.DirectFallback || r.Matched || r.Status != "PROXY_OR_TRACE_UNAVAILABLE" {
+	if calls.Load() != 1 || r.DirectFallback || r.Matched || r.Status != "PROBE_PROXY_CONNECT_REJECTED" {
 		t.Fatal("failed proxy did not remain closed")
 	}
 }

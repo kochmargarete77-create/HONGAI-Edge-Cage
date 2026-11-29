@@ -31,11 +31,12 @@ type workbenchAddress struct {
 	Instance string `json:"instance"`
 }
 type environmentOperations struct {
-	inventory func(context.Context) (EnvironmentInventory, error)
-	coherence func(context.Context) (coherenceReport, error)
-	probe     func(context.Context, EnvironmentSettings) (ProxyObservation, error)
-	launch    func(context.Context, OfficialClient) error
-	reveal    func(context.Context, string) error
+	inventory    func(context.Context) (EnvironmentInventory, error)
+	coherence    func(context.Context) (coherenceReport, error)
+	probe        func(context.Context, EnvironmentSettings) (ProxyObservation, error)
+	launch       func(context.Context, OfficialClient) error
+	reveal       func(context.Context, string) error
+	readSettings func(context.Context, string) (EnvironmentSettings, error)
 }
 type environmentServer struct {
 	root, token, baseURL, instance string
@@ -65,13 +66,46 @@ func newEnvironmentServer(root, base, token string, ops environmentOperations) *
 	} else if previous != nil {
 		s.coherence, s.coherenceStatus = previous, "PREVIOUS_SESSION"
 	}
-	if c, e := loadEnvironmentSettings(root); e == nil {
+	readSettings := ops.readSettings
+	if readSettings == nil {
+		readSettings = func(_ context.Context, root string) (EnvironmentSettings, error) {
+			return loadEnvironmentSettings(root)
+		}
+	}
+	if c, e := readSettings(ctx, root); e == nil {
 		s.settings = &c
 	} else if _, statError := os.Lstat(filepath.Join(root, "environment-settings.sealed")); !os.IsNotExist(statError) {
 		s.lastCode = "EXISTING_SETTINGS_UNREADABLE_RESTORE_OR_REVIEW_REQUIRED"
 		s.configurationIssue = s.lastCode
 	}
 	return s
+}
+
+// An explicit recovery read must not refresh cleanup markers, create a key or
+// rewrite ciphertext. platformOpen only requests an existing platform key.
+func readExistingEnvironmentSettings(ctx context.Context, root string) (EnvironmentSettings, error) {
+	var settings EnvironmentSettings
+	if ctx.Err() != nil {
+		return settings, errors.New("SETTINGS_RELOAD_CANCELLED")
+	}
+	if !validEnvironmentOwner(root) {
+		return settings, errors.New("ENVIRONMENT_OWNERSHIP_REQUIRED")
+	}
+	sealed, err := readSmall(filepath.Join(root, "environment-settings.sealed"))
+	if err != nil {
+		return settings, err
+	}
+	plain, err := platformOpen(sealed, root)
+	if err != nil {
+		return settings, err
+	}
+	if ctx.Err() != nil {
+		return settings, errors.New("SETTINGS_RELOAD_CANCELLED")
+	}
+	if json.Unmarshal(plain, &settings) != nil {
+		return settings, errors.New("ENVIRONMENT_SETTINGS_INVALID")
+	}
+	return settings, validateEnvironmentSettings(settings)
 }
 func apiError(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -276,6 +310,10 @@ func (s *environmentServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 409, "OPERATION_ALREADY_RUNNING")
 			return
 		}
+		if s.configurationIssue != "" {
+			apiError(w, 409, "EXISTING_SETTINGS_UNREADABLE_RESTORE_OR_REVIEW_REQUIRED")
+			return
+		}
 		if e = appendEnvironmentEvent(s.root, "SETTINGS", "SAVE_REQUESTED"); e != nil {
 			apiError(w, 409, safeEnvironmentCode(e))
 			return
@@ -304,7 +342,7 @@ func (s *environmentServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 400, "ACTION_INVALID")
 			return
 		}
-		if input.Action != "inventory" && input.Action != "probe" && input.Action != "launch" && input.Action != "coherence" {
+		if input.Action != "inventory" && input.Action != "probe" && input.Action != "launch" && input.Action != "coherence" && input.Action != "reload-settings" {
 			apiError(w, 400, "ACTION_NOT_SUPPORTED")
 			return
 		}
@@ -341,7 +379,7 @@ func (s *environmentServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 func (s *environmentServer) startAction(action string) error {
-	if action != "inventory" && action != "probe" && action != "launch" && action != "coherence" {
+	if action != "inventory" && action != "probe" && action != "launch" && action != "coherence" && action != "reload-settings" {
 		return errors.New("ACTION_NOT_SUPPORTED")
 	}
 	s.mu.Lock()
@@ -355,6 +393,10 @@ func (s *environmentServer) startAction(action string) error {
 	}
 	var cfg EnvironmentSettings
 	if action == "probe" || action == "launch" {
+		if s.configurationIssue != "" {
+			s.mu.Unlock()
+			return errors.New("EXISTING_SETTINGS_UNREADABLE_RESTORE_OR_REVIEW_REQUIRED")
+		}
 		if s.settings == nil {
 			s.mu.Unlock()
 			return errors.New("APPROVED_CONFIGURATION_REQUIRED")
@@ -365,7 +407,11 @@ func (s *environmentServer) startAction(action string) error {
 			return errors.New("COMPLETE_STAGE_ONE_ASSESSMENT_FIRST")
 		}
 	}
-	if e := appendEnvironmentEvent(s.root, strings.ToUpper(action), "REQUESTED"); e != nil {
+	eventKind, requestedCode := strings.ToUpper(action), "REQUESTED"
+	if action == "reload-settings" {
+		eventKind, requestedCode = "SETTINGS", "RELOAD_REQUESTED"
+	}
+	if e := appendEnvironmentEvent(s.root, eventKind, requestedCode); e != nil {
 		s.mu.Unlock()
 		return e
 	}
@@ -389,7 +435,22 @@ func (s *environmentServer) startAction(action string) error {
 		var inv *EnvironmentInventory
 		var probe *ProxyObservation
 		var coherence *coherenceReport
+		var reloadedSettings *EnvironmentSettings
 		coherenceSaved := false
+		if action == "reload-settings" {
+			loader := s.ops.readSettings
+			if loader == nil {
+				loader = readExistingEnvironmentSettings
+			}
+			var loaded EnvironmentSettings
+			loaded, e = loader(ctx, s.root)
+			if e == nil {
+				e = validateEnvironmentSettings(loaded)
+				if e == nil {
+					reloadedSettings = &loaded
+				}
+			}
+		}
 		if action == "coherence" {
 			if s.ops.coherence == nil {
 				e = errors.New("COHERENCE_COLLECTOR_UNAVAILABLE")
@@ -455,6 +516,21 @@ func (s *environmentServer) startAction(action string) error {
 			}
 		}
 		s.mu.Lock()
+		if action == "reload-settings" {
+			if s.closing || s.ctx.Err() != nil || ctx.Err() != nil {
+				// A stopped/cancelled read cannot replace cached settings or
+				// make an existing configuration issue disappear.
+				code = "SETTINGS_RELOAD_CANCELLED"
+			} else if e != nil || reloadedSettings == nil {
+				s.configurationIssue = "EXISTING_SETTINGS_UNREADABLE_RESTORE_OR_REVIEW_REQUIRED"
+				code = s.configurationIssue
+			} else {
+				s.settings = reloadedSettings
+				s.configurationIssue = ""
+				s.probe = nil
+				code = "SETTINGS_RELOADED_EXISTING_CIPHERTEXT"
+			}
+		}
 		if action == "coherence" {
 			if coherenceSaved {
 				// A completed pointer commit precedes a later stop request. Keep
@@ -483,7 +559,7 @@ func (s *environmentServer) startAction(action string) error {
 		s.lastCode = code
 		s.busy = false
 		s.operation = ""
-		if appendEnvironmentEvent(s.root, strings.ToUpper(action), code) != nil {
+		if appendEnvironmentEvent(s.root, eventKind, code) != nil {
 			s.lastCode = "ACTION_COMPLETED_AUDIT_REVIEW_REQUIRED"
 		}
 		s.mu.Unlock()

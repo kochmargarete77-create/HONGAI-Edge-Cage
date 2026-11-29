@@ -48,6 +48,15 @@ network kill switch, Claude installer, or account-safety certification.
 - A native executable fronts explicitly selected **local stdio MCP servers**.
   The original command, static arguments and server environment are retained in
   a protected binding; no shell command is built from tool arguments.
+- New selected-tool installations resolve bare commands using an explicitly
+  supplied server `PATH`, without changing the parent process environment or
+  invoking a login shell. Search directories must be absolute and nonempty;
+  lookup failure never falls back to a different parent PATH. Only the selected
+  upstream executable may resolve a normal bin symlink to its real target.
+  Owned config/runtime/binding path guards remain unchanged. Windows retains
+  its restricted npm/npx shim conversion and treats explicit extensions exactly.
+  Existing bindings are not silently replaced; an old receipt whose original
+  command cannot be proved under current lookup rules requires review.
 - Normal requests and meaningful file/code results are preserved. Only explicitly
   configured sensitive literals are replaced in supported text/structured outputs.
   Plain text, JSON escapes and declared URL/base64 representations are supported.
@@ -112,6 +121,24 @@ to the explicitly selected fields; unrelated values can still contain sensitive
 data. Binary data, arbitrary encodings and native client telemetry remain outside
 this component. The component neither changes nor hides the host's real hardware
 or geographical identity from the operating system.
+
+## Compatibility diagnostics and explicit storage retry
+
+The approved-loopback HTTPS trace reports fixed, redacted failure categories for
+proxy refusal/authentication, typed TLS verification errors, DNS lookup errors,
+timeouts and cancellation. Unknown failures remain unknown. Certificate checks
+stay enabled; no CA is installed, no proxy credential is exported and no direct
+fallback is added. These are observations of this trace request, not an account
+restriction, system-wide DNS leakage or official-client traffic verdict.
+
+When existing workbench settings are unreadable, the user can explicitly choose
+`reload-settings` after restoring access. It reopens existing ciphertext/key
+material, never resets or rewrites them, and never runs automatically during
+status polling. Success clears old probe results; failure keeps the configuration
+issue and blocks save/probe/launch until resolved. Stop/cancellation discards late
+results. Fixed outcome events may be appended to the existing diagnostic log.
+An undiscovered standard profile directory remains an unconfirmed candidate
+location; it is not evidence that Claude has no saved session.
 
 Cancellation closes only the three pipes owned by that bridge invocation and
 reaps the direct upstream process. It does not claim to terminate all descendants
