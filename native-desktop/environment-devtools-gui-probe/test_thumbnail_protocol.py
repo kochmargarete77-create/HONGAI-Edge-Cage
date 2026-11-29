@@ -24,6 +24,7 @@ class ThumbnailProtocolFixtures(unittest.TestCase):
             value[key] = True
         value.update(schema="hongai.owned-window-thumbnail.v1", status="CAPTURED_TOP_STRIP_ONLY",
                      code="OWNED_TOP_STRIP_DIAGNOSTIC_WRITTEN", scope="FRESH_CI_OWNED_SINGLE_WINDOW_TOP_STRIP",
+                     contentScope="MAY_INCLUDE_FRESH_UNAUTHENTICATED_PAGE_OR_DOM_TEXT",
                      pngWidth=1, pngHeight=1, pngBytes=len(self.PNG))
         return value
 
@@ -101,6 +102,10 @@ class ThumbnailProtocolFixtures(unittest.TestCase):
             with mock.patch.object(subject, "run", return_value={"status": "NOT_ACCEPTED", "code": "SYNTHETIC"}) as run, contextlib.redirect_stdout(output):
                 subject.main(["--app", "/SYNTHETIC/Claude.app", "--archive", "/SYNTHETIC/Claude.zip", "--session", "/SYNTHETIC/session", *flag])
             self.assertEqual(run.call_args.kwargs["diagnostic_window_thumbnail"], bool(flag))
+
+    def test_visual_strip_scope_does_not_claim_no_page_or_dom_text(self):
+        self.error("WINDOW_THUMBNAIL_DIAGNOSTIC_SCOPE_INVALID",
+                   lambda: subject.validate_thumbnail_diagnostic({**self.diagnostic(), "contentScope": "NO_PAGE_TEXT"}))
 
 
 if __name__ == "__main__":

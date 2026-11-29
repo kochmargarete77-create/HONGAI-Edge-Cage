@@ -20,6 +20,20 @@ Pure fixtures do not invoke codesign or any official application.
 
 `python3 audit_asar_config.py --app "$RUNNER_TEMP/.../Claude.app"`
 
-All findings remain `STATIC_LITERAL_PROXIMITY_NOT_CALL_GRAPH_OR_RUNTIME_CONFIG_USE`.
-This is evidence for designing the next real runtime test, not native model
-consumption or full environment acceptance.
+The original literal report remains
+`STATIC_LITERAL_PROXIMITY_NOT_CALL_GRAPH_OR_RUNTIME_CONFIG_USE`.
+
+An additional AST report parses two exact hash-pinned factory entries in memory.
+It records bounded lexical call, binding, scope and guard relationships, using a
+SHA-512-verified Acorn 8.15.0 dependency and separately verified parser module.
+It does not execute or export factory JavaScript, install npm lifecycle scripts,
+or treat static relationships as runtime configuration adoption. AST positions
+use UTF-16 code units; literal positions use byte offsets. They must not be mixed.
+An explicit limited status identifies truncated relationship output.
+
+The full factory AST analysis runs only on disposable hosted Mac CI, with a
+90-second worker bound and a bounded Node heap. Local fixtures use only small
+self-owned JavaScript. CI exports metadata and test logs, never application code,
+account data or profiles. Neither report changes hardware, locale, time zone,
+region or application identity. Native model consumption and full environment
+acceptance remain false.

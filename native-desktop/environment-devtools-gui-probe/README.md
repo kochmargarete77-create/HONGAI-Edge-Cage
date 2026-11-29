@@ -23,7 +23,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 native-devtools-gui-probe/run_gui_probe.py \
 4. 使用[当前 MCP 文档](https://modelcontextprotocol.io/docs/2026-07-28/tools/debugging#using-chrome-devtools)的 Command-Option-I；仅未观察到 DevTools 窗口时，再试 GitHub 旧文档的 Command-Option-Shift-I，最多两个明确来源的候选，并记录枚举。发出按键不代表打开成功，必须实际识别自身 AX 窗口、Console prompt、该 prompt 的 `console-messages` 祖先，且各 AX 对象的 PID 必须仍属于已核对本轮进程。DOM ID 未映射到 AX 标识或结构不明确时返回缺测，**不降级全树搜任意 marker**。AX 每阶段最多10秒，消息0.2秒，分页64，最多512节点/深12。控制台输出先取字符数，最多2048字符，再以有界 `AXStringForRange` 读取；不导出 AX 树、页面正文、网络正文、窗口 URL 或任意 console 文本。
 5. 固定只读表达式使用两个独立 nonce。完整 marker 在输入中分段拼接，完整预期 JSON 不在表达式里；提交 Return 前核对结果不存在，提交后仅在已识别输出区域解析当前 marker 的完整 JSON。排除输入 prompt 子树；命令 echo 无完整 marker；预先出现的 eager/旧结果拒绝。
 6. 现场读取仅为 origin 枚举、top-level 布尔、已知未登录路由布尔和 `Intl.DateTimeFormat().resolvedOptions().timeZone`。只有唯一 DevTools 内容窗口匹配 `https://claude.ai`、顶层、明确未登录路由后，再用第二 nonce 在同一窗口确认，才记只读 metadata 观察。iframe、titlebar、未知 origin、未知登录状态或多个内容候选都不认成功。**AX 窗口不是 CDP targetId**，本阶段不声称取得原生进程或所有 JS world 的身份。
-7. 不读写剪贴板、不用 AppleScript、不截图、不读取 Cookie/Token/配置内容，不调用网络业务接口。按目标 PID 发送有限键盘事件；每段输入前核对 DevTools 窗口/Console prompt 焦点，变化即停。默认资料由官方 app 正常生成，不归档、不删除。
+7. 不读写剪贴板、不用 AppleScript、默认不截图，不读取 Cookie/Token/配置内容，不调用网络业务接口。只有后文显式 CI 可选参数允许单窗条带诊断，其像素可能包含 fresh 未登录页面或 DOM 文字。按目标 PID 发送有限键盘事件；每段输入前核对 DevTools 窗口/Console prompt 焦点，变化即停。默认资料由官方 app 正常生成，不归档、不删除。
 8. broker 工作期限140秒，随后精确 TERM/KILL 清理已核对 PID/启动时间/路径的本轮进程；wrapper165秒后发 stop，再给10秒收敛。超限无法确认清理就失败，不输出绿色。无全局 pkill，不碰远控/Clash。未完成的启动请求也不能记清理已验证。原始 stderr 丢弃，固定阶段和失败码保留。
 
 ## 首轮真实 GUI 反馈后的最小诊断修复
@@ -87,7 +87,20 @@ python3 run_gui_probe.py --app "$HONGAI_OFFICIAL_CI_APP" \
 
 `--thumbnail-policy-fixtures` 在原生 CI 编译的同一自有 broker 中运行8项合成测试，不读取真实窗口或进程、不截图。它验证 point/像素分离、异常/重复几何拒绝、画幅限制和 PNG 编码；红色顶部/蓝色底部固定像素图经同一裁剪与 PNG 解码后必须只剩红色，证明保存的是顶部。其 receipt 固定 `SYNTHETIC_FIXED_FIXTURE/realWindowCaptured=false`，不能作为官方窗口诊断证据。
 
-输出 schema `hongai.official-devtools-gui-probe.v1`。`settingsWritten`、`devToolsOpened`、`targetIdentified`、`metadataReadbackAccepted`、`cleanupVerified` 分开。成功状态仅 `READ_ONLY_RENDERER_METADATA_OBSERVED`；原生硬件/helper/MCP/账号业务/首次启动覆盖/完整环境始终 false。该阶段不做 Sensors/Protocol Monitor 时区覆盖，后续必须在真实只读接入成功后另行实现与验收，不能把 `restored=false` 解释成已完成复原。
+## 真实条带确认 DevTools 后的公开 Console 选择
+
+GUI6 的单窗条带已实际显示 `Developer Tools`，当前为 Elements 面板，Console 标签可见。它纠正了旧实现只识别 `DevTools` 标题、且先要求英文 `Panels` AX 组合的过窄假设；并不证明任何 JavaScript 元数据已读回。**该条带包含未登录页面的 Elements DOM 片段**：历史 `pageBodyOrNetworkRead=false` 只能解释为未做程序化 body/network payload 抽取，不能解释为像素中完全没有页面文字。历史产物保留不改；新报告明确 `pageBodyOrNetworkReadScope=NO_PROGRAMMATIC_BODY_OR_NETWORK_PAYLOAD_EXTRACTION`，条带诊断明确 `contentScope=MAY_INCLUDE_FRESH_UNAUTHENTICATED_PAGE_OR_DOM_TEXT`。
+
+- 对唯一新 owned 窗口，只把精确 `DevTools` 或 `Developer Tools` 标题前缀作为执行一个公开 Console 选择动作的候选条件；不解析/导出标题 URL，不据标题认 renderer origin。核对 actual app/窗口焦点和进程身份后，仅发送一次 [Chrome 官方 Console 快捷键 Command-Option-J](https://developer.chrome.com/docs/devtools/console/reference#open_the_console_panel)，不增加调试启动参数，不先扫描 Elements 的大文本树寻找可操作控件。
+- 之后重新定位实际 Console prompt 和同窗口输出祖先，优先用二者结构判定；英文 `Panels`、Customize 工具栏映射不再是这条路径的先决条件。发送快捷键本身不设置 `devToolsOpened` 或 metadata 接受标记。
+- [Chromium 原生 Mac 实现](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/ui/accessibility/platform/ax_platform_node_cocoa.mm) 中 `AXDOMIdentifier` getter 读取 `kHtmlId`。本轮只以真实 `AXDOMIdentifier=console-messages` 证明该输出祖先的 DOM 身份；`AXIdentifier` 是另一个属性，只独立计数，取消把它当 DOM id 的 fallback。DOM 属性不暴露或没有同 prompt 的明确祖先就仍缺测，不在任意 group/window 文本中找 nonce。
+- 新增仅固定角色、已知标签/属性的可读计数与遍历深度边界标记；不导出 AX 全文、原始标签、页面源码或网络载荷。零计数只描述本次有界扫描，没有观测到不等于全平台不存在。
+- 强验收保持：唯一实际输入窗口与 prompt、每次事件前的 PID/启动时刻/路径和焦点复核、提交前不存在的分段 nonce、提交后明确输出区的完整 JSON、白名单 origin/顶层/未登录路由、第二 nonce 同窗口确认及精确清理。若仍失败，条带只作诊断，不改变 Stage1 结论。
+- 当前仍只允许一个新候选窗口。若后续实际出现两个 DevTools，必须另外设计逐窗的独立只读 origin 取证并唯一归属内容 renderer；这一轮未实现该扩展，绝不任选一个或按标题 URL 断定主内容。
+
+原生 CI 同一源新增 `--console-policy-fixtures` 六项合成标题/DOM 属性政策反例，固定 `realConsoleOpened=false`。本轮所有原生硬件、helper/MCP、账号业务、首次启动及完整环境覆盖仍 false；不把 Console 局部读回候选提升为全原生接入。
+
+输出 schema `hongai.official-devtools-gui-probe.v1`。`settingsWritten`、`devToolsOpened`、`targetIdentified`、`metadataReadbackAccepted`、`cleanupVerified` 分开。成功状态仅 `READ_ONLY_RENDERER_METADATA_OBSERVED`；原生硬件/helper/MCP/账号业务/首次启动覆盖/完整环境始终 false。本探针仅用于官方客户端兼容和只读诊断，不进行或规划 Sensors/Protocol Monitor 时区、locale、hardware 或地区覆写，不开展伪造设备身份或让签名客户端采用虚假环境信号的实验。`restored=false` 不表示已完成任何环境覆写的复原。
 
 ## 纯测试
 

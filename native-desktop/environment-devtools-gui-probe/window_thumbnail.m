@@ -131,6 +131,7 @@ NSDictionary *HONGAICaptureOwnedWindowThumbnail(AXUIElementRef app, AXUIElementR
                                                NSString *directory, double seconds, BOOL (^sameOwned)(pid_t), BOOL (^mayContinue)(void)) {
     NSMutableDictionary *result = [@{@"schema": @"hongai.owned-window-thumbnail.v1", @"status": @"NOT_CAPTURED", @"code": @"NOT_STARTED",
         @"scope": @"FRESH_CI_OWNED_SINGLE_WINDOW_TOP_STRIP", @"permissionCheckedHere": @YES,
+        @"contentScope": @"MAY_INCLUDE_FRESH_UNAUTHENTICATED_PAGE_OR_DOM_TEXT",
         @"screenCaptureAccess": @NO, @"captureRequested": @NO, @"windowMappingVerified": @NO, @"identityReverifiedBeforeWrite": @NO,
         @"fullFramePersisted": @NO, @"otherWindowsCaptured": @NO, @"accountOrProfileRead": @NO,
         @"changesStage1Acceptance": @NO, @"pngWidth": @0, @"pngHeight": @0, @"pngBytes": @0} mutableCopy];

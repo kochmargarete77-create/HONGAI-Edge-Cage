@@ -1,4 +1,4 @@
-name: Signed factory Desktop runtime configuration literal audit
+name: Signed factory Desktop read-only configuration diagnostics
 on:
   push:
     branches: [native-desktop-development]
@@ -23,7 +23,9 @@ jobs:
           set -euo pipefail
           export TMPDIR="$RUNNER_TEMP/hongai-runtime-config-tmp/"
           mkdir -p "$TMPDIR" dist
-          python3 -m unittest discover -s . -p 'test_*.py' -v >dist/parser-tests.txt 2>&1
+          export HONGAI_AST_PARSER_CACHE="$RUNNER_TEMP/acorn-ast-$GITHUB_RUN_ID"
+          python3 -S trace_asar_config_ast.py --prepare-parser --parser-cache "$HONGAI_AST_PARSER_CACHE" >dist/parser-dependency.json
+          python3 -S -m unittest discover -s . -p 'test_*.py' -v >dist/parser-tests.txt 2>&1
           official="$(mktemp -d "$RUNNER_TEMP/hongai-runtime-config-XXXXXX")"
           python3 ../environment-capabilities/fetch_official.py --platform mac --directory "$official" >dist/official-source.json
           python3 -c 'import hashlib,sys; expected="800806556cacece6bdacbb9f3aef1849a9ed8d6fc2ee0eb2ed881a098d094eab"; assert hashlib.file_digest(open(sys.argv[1],"rb"),"sha256").hexdigest()==expected,"MATCHED_OFFICIAL_PACKAGE_REQUIRED"' "$official/Claude.zip"
@@ -31,6 +33,7 @@ jobs:
           expanded="$(mktemp -d "$official/expanded-XXXXXX")"
           ditto -x -k "$official/Claude.zip" "$expanded"
           python3 audit_asar_config.py --app "$expanded/Claude.app" >dist/static-config-literals.json
+          python3 -S trace_asar_config_ast.py --app "$expanded/Claude.app" --parser-cache "$HONGAI_AST_PARSER_CACHE" >dist/static-config-ast.json
       - name: Upload bounded metadata, no vendor code or profiles
         if: always()
         uses: actions/upload-artifact@v4

@@ -222,7 +222,7 @@ static NSArray *WalkExcluding(AXUIElementRef element, AXUIElementRef excluded) {
         if (excluded && CFEqual(value, excluded)) continue;
         [result addObject:(__bridge id)value];
         NSUInteger depth = [node[@"depth"] unsignedIntegerValue];
-        if (depth >= 12) continue;
+        if (depth >= 12) { UIDiagnostics[@"axTraversalDepthBoundObserved"] = @YES; continue; }
         for (id child in AXChildren(value, kAXChildrenAttribute)) {
             if (CFGetTypeID((__bridge CFTypeRef)child) != AXUIElementGetTypeID()) continue;
             [queue addObject:@{@"element": child, @"depth": @(depth + 1)}];
@@ -333,7 +333,8 @@ static NSArray *WindowSnapshot(AXUIElementRef appAX) {
     return CFBridgingRelease(windows);
 }
 static BOOL DevToolsTitle(NSString *title) {
-    return [title isEqualToString:@"DevTools"] || [title hasPrefix:@"DevTools - "];
+    return [title isEqualToString:@"DevTools"] || [title hasPrefix:@"DevTools - "] ||
+           [title isEqualToString:@"Developer Tools"] || [title hasPrefix:@"Developer Tools - "];
 }
 static void WindowServerDiagnostics(void) {
     // Window metadata only, never capture pixels or read any window-name field.
@@ -489,13 +490,27 @@ static AXUIElementRef ConsolePrompt(AXUIElementRef window) {
     UIDiagnostics[@"consolePromptCount"] = @(count);
     return count == 1 && selected ? (AXUIElementRef)CFRetain(selected) : NULL;
 }
+static BOOL ConsoleMessagesDOMIdentifier(NSString *domIdentifier, NSString *nativeIdentifier) {
+    (void)nativeIdentifier; // Explicitly not a fallback for DOM identity.
+    return [domIdentifier isEqualToString:@"console-messages"];
+}
 static AXUIElementRef OutputContainer(AXUIElementRef prompt, AXUIElementRef window) {
     AXUIElementRef cursor = (AXUIElementRef)CFRetain(prompt);
+    NSUInteger domReadable = 0, nativeReadable = 0;
+    UIDiagnostics[@"consoleOutputIdentifierSource"] = @"NOT_OBSERVED";
     for (NSUInteger depth = 0; depth < 10; depth++) {
         if (CFEqual(cursor, window)) break; // Do not search outside this new owned window.
         NSString *identifier = AXString(cursor, CFSTR("AXDOMIdentifier"), 128);
-        if (!identifier) identifier = AXString(cursor, kAXIdentifierAttribute, 128);
-        if ([identifier isEqualToString:@"console-messages"]) return cursor;
+        // Chromium's AXDOMIdentifier getter maps HTML id. Native AXIdentifier
+        // is a distinct attribute: diagnose it, never use it as DOM-id proof.
+        if (identifier) domReadable++;
+        NSString *nativeIdentifier = AXString(cursor, kAXIdentifierAttribute, 128);
+        if (nativeIdentifier) nativeReadable++;
+        UIDiagnostics[@"consoleOutputDOMIdentifierReadableCount"] = @(domReadable);
+        UIDiagnostics[@"consoleOutputNativeIdentifierReadableCount"] = @(nativeReadable);
+        if (ConsoleMessagesDOMIdentifier(identifier, nativeIdentifier)) {
+            UIDiagnostics[@"consoleOutputIdentifierSource"] = @"AX_DOM_IDENTIFIER"; return cursor;
+        }
         id parent = AX(cursor, kAXParentAttribute);
         if (!parent || CFGetTypeID((__bridge CFTypeRef)parent) != AXUIElementGetTypeID()) break;
         AXUIElementRef next = (AXUIElementRef)CFRetain((__bridge CFTypeRef)parent);
@@ -537,6 +552,22 @@ static BOOL VerifyDevToolsStructure(AXUIElementRef window, AXUIElementRef *conso
     UIDiagnostics[@"devToolsStructureMode"] = @"NOT_IDENTIFIED";
     UIDiagnostics[@"devToolsStructureVerified"] = @NO;
     UIDiagnostics[@"consoleOutputStructureCount"] = @0;
+    for (NSString *key in @[@"panelsTabGroupCount", @"panelsConsoleTabCount", @"panelsCompanionTabCount", @"devToolsCustomizeButtonCount"])
+        UIDiagnostics[key] = NSNull.null;
+    // After the public Console action, actual prompt/output is the proof.
+    // Do not require an English Panels group or toolbar mapping first.
+    AXUIElementRef prompt = ConsolePrompt(window);
+    AXUIElementRef output = prompt ? OutputContainer(prompt, window) : NULL;
+    BOOL direct = prompt && output;
+    if (output) CFRelease(output);
+    if (prompt) CFRelease(prompt);
+    UIDiagnostics[@"consoleOutputStructureCount"] = @(direct ? 1 : 0);
+    if (direct) {
+        UIDiagnostics[@"devToolsStructureMode"] = @"DIRECT_CONSOLE_STRUCTURE";
+        UIDiagnostics[@"devToolsStructureVerified"] = @YES;
+        UIDiagnostics[@"newDevToolsCandidateCount"] = @1;
+        return YES;
+    }
     NSUInteger groups = 0, consoleTabs = 0, companions = 0, customize = 0;
     AXUIElementRef selected = NULL;
     NSArray *nodes = Walk(window);
@@ -562,20 +593,62 @@ static BOOL VerifyDevToolsStructure(AXUIElementRef window, AXUIElementRef *conso
     UIDiagnostics[@"panelsConsoleTabCount"] = @(consoleTabs);
     UIDiagnostics[@"panelsCompanionTabCount"] = @(companions);
     UIDiagnostics[@"devToolsCustomizeButtonCount"] = @(customize);
-    AXUIElementRef prompt = ConsolePrompt(window);
-    AXUIElementRef output = prompt ? OutputContainer(prompt, window) : NULL;
-    BOOL direct = prompt && output;
-    if (output) CFRelease(output);
-    if (prompt) CFRelease(prompt);
-    UIDiagnostics[@"consoleOutputStructureCount"] = @(direct ? 1 : 0);
-    if (direct) UIDiagnostics[@"devToolsStructureMode"] = @"DIRECT_CONSOLE_STRUCTURE";
-    else if (groups == 1 && consoleTabs == 1 && companions >= 2 && customize == 1 && selected) {
+    if (groups == 1 && consoleTabs == 1 && companions >= 2 && customize == 1 && selected) {
         *consoleTab = (AXUIElementRef)CFRetain(selected);
         UIDiagnostics[@"devToolsStructureMode"] = @"PANELS_CONTROLS_STRUCTURE";
     } else return NO;
     UIDiagnostics[@"devToolsStructureVerified"] = @YES;
     UIDiagnostics[@"newDevToolsCandidateCount"] = @1;
     return YES;
+}
+static void SelectPublicConsole(AXUIElementRef appAX, AXUIElementRef window) {
+    UIDiagnostics[@"publicConsoleSelectionRequested"] = @NO;
+    UIDiagnostics[@"publicConsoleSelectionAction"] = @"NOT_REQUESTED";
+    BOOL titleCandidate = DevToolsTitle(AXString(window, kAXTitleAttribute, 512));
+    UIDiagnostics[@"publicDevToolsTitleCandidate"] = B(titleCandidate);
+    if (!titleCandidate) return;
+    NSArray *candidates = NewOwnedWindowCandidates(appAX);
+    if (candidates.count != 1 || !CFEqual((__bridge CFTypeRef)candidates[0], window)) Fail(@"UNIQUE_DEVTOOLS_WINDOW_CHANGED");
+    RequireAXOwner(window);
+    InputApp = appAX; InputWindow = window; InputPrompt = NULL;
+    AXUIElementPerformAction(window, kAXRaiseAction);
+    AXUIElementSetAttributeValue(window, kAXMainAttribute, kCFBooleanTrue);
+    Pause(0.15); CheckInputFocus();
+    UIDiagnostics[@"publicConsoleSelectionRequested"] = @YES;
+    UIDiagnostics[@"publicConsoleSelectionAction"] = @"CHROME_CMD_OPTION_J";
+    Key(38, kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate); // Chrome public Console shortcut, not JS input.
+    Pause(0.3);
+}
+static void KnownConsoleAXDiagnostics(AXUIElementRef window) {
+    // Fixed role/attribute/label counts only. No AXValue, static text, DOM,
+    // page source or raw attribute values are exported by this diagnostic.
+    NSArray *nodes = Walk(window);
+    NSUInteger web = 0, group = 0, tabs = 0, text = 0, label = 0, dom = 0, native = 0, messages = 0, prompt = 0;
+    for (id value in nodes) {
+        AXUIElementRef element = (__bridge AXUIElementRef)value;
+        NSString *role = AXString(element, kAXRoleAttribute, 80);
+        if ([role isEqualToString:@"AXWebArea"]) web++;
+        if ([role isEqualToString:@"AXTabGroup"]) group++;
+        BOOL tab = TabRole(role), entry = [role isEqualToString:@"AXTextArea"] || [role isEqualToString:@"AXTextField"];
+        if (tab) { tabs++; if (FixedControlLabel(element, @"Console")) label++; }
+        if (entry) text++;
+        if (!tab && !entry && ![@[@"AXWebArea", @"AXTabGroup", @"AXGroup", @"AXScrollArea"] containsObject:role ?: @""]) continue;
+        NSString *identifier = AXString(element, CFSTR("AXDOMIdentifier"), 128);
+        if (identifier) dom++;
+        if (AXString(element, kAXIdentifierAttribute, 128)) native++;
+        if ([identifier isEqualToString:@"console-messages"]) messages++;
+        if ([identifier isEqualToString:@"console-prompt"]) prompt++;
+    }
+    UIDiagnostics[@"knownAXNodeCount"] = @(nodes.count);
+    UIDiagnostics[@"knownAXWebAreaCount"] = @(web);
+    UIDiagnostics[@"knownAXTabGroupCount"] = @(group);
+    UIDiagnostics[@"knownAXTabCount"] = @(tabs);
+    UIDiagnostics[@"knownAXTextEntryCount"] = @(text);
+    UIDiagnostics[@"knownConsoleLabelCount"] = @(label);
+    UIDiagnostics[@"knownDOMIdentifierReadableCount"] = @(dom);
+    UIDiagnostics[@"knownNativeIdentifierReadableCount"] = @(native);
+    UIDiagnostics[@"knownConsoleMessagesDOMCount"] = @(messages);
+    UIDiagnostics[@"knownConsolePromptDOMCount"] = @(prompt);
 }
 static void Focus(AXUIElementRef appAX, AXUIElementRef window, AXUIElementRef prompt) {
     Liveness();
@@ -747,9 +820,25 @@ static int ProcessPolicyFixtures(void) {
     if (output) fwrite(output.bytes, 1, output.length, stdout);
     fputc('\n', stdout); return passed ? 0 : 2;
 }
+static int ConsolePolicyFixtures(void) {
+    NSUInteger checks = 0;
+    if (!Env(@"GITHUB_ACTIONS", @"true") || !Env(@"RUNNER_OS", @"macOS") || !Env(@"RUNNER_ENVIRONMENT", @"github-hosted")) return 2;
+    if (DevToolsTitle(@"Developer Tools - https://example.invalid/login")) checks++;
+    if (DevToolsTitle(@"DevTools - https://example.invalid/login") && DevToolsTitle(@"Developer Tools")) checks++;
+    if (!DevToolsTitle(@"An ordinary page") && !DevToolsTitle(@"Page - Developer Tools") && !DevToolsTitle(@"Developer Tools Login")) checks++;
+    if (!ConsoleMessagesDOMIdentifier(nil, @"console-messages")) checks++;
+    if (ConsoleMessagesDOMIdentifier(@"console-messages", @"unrelated-native-id")) checks++;
+    if (!ConsoleMessagesDOMIdentifier(@"console-prompt", @"console-messages") && !ConsoleMessagesDOMIdentifier(@"", @"console-messages")) checks++;
+    NSDictionary *value = @{@"schema": @"hongai.console-policy-fixtures.v1", @"source": @"SYNTHETIC_FIXED_FIXTURE",
+        @"checks": @(checks), @"status": checks == 6 ? @"PASS" : @"FAIL", @"realConsoleOpened": @NO};
+    NSData *output = [NSJSONSerialization dataWithJSONObject:value options:0 error:NULL];
+    if (output) fwrite(output.bytes, 1, output.length, stdout);
+    fputc('\n', stdout); return checks == 6 ? 0 : 2;
+}
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc == 2 && strcmp(argv[1], "--snapshot-policy-fixtures") == 0) return ProcessPolicyFixtures();
+        if (argc == 2 && strcmp(argv[1], "--console-policy-fixtures") == 0) return ConsolePolicyFixtures();
         if (argc == 2 && strcmp(argv[1], "--thumbnail-policy-fixtures") == 0) {
             if (!Env(@"GITHUB_ACTIONS", @"true") || !Env(@"RUNNER_OS", @"macOS") || !Env(@"RUNNER_ENVIRONMENT", @"github-hosted")) return 2;
             NSDictionary *value = HONGAIThumbnailPolicyFixtures();
@@ -766,6 +855,7 @@ int main(int argc, const char *argv[]) {
                     @"restored": @NO, @"cleanupVerified": @NO, @"rootTerminationObserved": @NO,
                     @"keyboardEventsSent": @NO, @"promptRequested": @NO, @"tccModified": @NO,
                     @"clipboardReadOrWritten": @NO, @"pageBodyOrNetworkRead": @NO,
+                    @"pageBodyOrNetworkReadScope": @"NO_PROGRAMMATIC_BODY_OR_NETWORK_PAYLOAD_EXTRACTION",
                     @"nativeHardwareReadsCovered": @NO, @"helperAndMcpReadsCovered": @NO,
                     @"accountBusinessTested": @NO, @"fullEnvironmentAccepted": @NO,
                     @"firstLaunchReadsCovered": @NO, @"officialCodeModified": @NO} mutableCopy];
@@ -893,6 +983,8 @@ int main(int argc, const char *argv[]) {
                 for (id value in candidates) {
                     Stage(@"READING_DEVTOOLS_WINDOW_METADATA");
                     AXUIElementRef window = (__bridge AXUIElementRef)value;
+                    Stage(@"SELECTING_PUBLIC_CONSOLE_PANEL");
+                    SelectPublicConsole(appAX, window);
                     Stage(@"VERIFYING_UNIQUE_NEW_WINDOW_DEVTOOLS_STRUCTURE");
                     AXUIElementRef consoleTab = NULL;
                     double structureEnd = MIN(Deadline, Now() + 6);
@@ -907,6 +999,8 @@ int main(int argc, const char *argv[]) {
                         Pause(0.2);
                     }
                     if (!structure) {
+                        Stage(@"DIAGNOSING_KNOWN_CONSOLE_AX_STRUCTURE");
+                        KnownConsoleAXDiagnostics(window);
                         if (ThumbnailDirectory) {
                             Report[@"windowThumbnailDiagnostic"] = HONGAICaptureOwnedWindowThumbnail(appAX, InitialMainWindow, window,
                                 ThumbnailDirectory, MIN(8.0, MAX(0.0, Deadline - Now())), ^BOOL(pid_t pid) {

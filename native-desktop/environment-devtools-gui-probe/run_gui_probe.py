@@ -37,7 +37,7 @@ ALWAYS_FALSE = {
     "accountBusinessTested", "fullEnvironmentAccepted", "firstLaunchReadsCovered", "officialCodeModified",
 }
 TEXT_KEYS = {"schema", "source", "status", "phase", "code", "permissionsScope", "runID", "originCategory",
-             "initialTimeZone", "confirmationTimeZone", "shortcutCandidate"}
+             "initialTimeZone", "confirmationTimeZone", "shortcutCandidate", "pageBodyOrNetworkReadScope"}
 UI_BOOLEAN_KEYS = {
     "activationRequestAccepted", "applicationActive", "applicationHidden", "applicationFinishedLaunching",
     "focusedWindowOwned", "uniqueMainWindowFocused", "newOwnedWindowObserved", "menuBarObserved",
@@ -46,6 +46,7 @@ UI_BOOLEAN_KEYS = {
     "devToolsStructureVerified", "consoleTabActionInvoked", "consoleTabSelected",
     "manualAccessibilitySettable", "manualAccessibilityEnableRequested", "manualAccessibilityRestoreRequested",
     "manualAccessibilityRestoreReadbackMatches",
+    "publicDevToolsTitleCandidate", "publicConsoleSelectionRequested", "axTraversalDepthBoundObserved",
 }
 UI_COUNT_KEYS = {
     "axWindowCount", "ownedWindowServerCount", "ownedOnscreenNormalWindowCount", "ownedAXWindowCount",
@@ -54,6 +55,9 @@ UI_COUNT_KEYS = {
     "newOwnedWindowCount", "panelsTabGroupCount", "panelsConsoleTabCount", "panelsCompanionTabCount",
     "devToolsCustomizeButtonCount", "consolePromptCount", "consoleOutputStructureCount",
     "processSnapshotBasicCount", "processSnapshotPreciseCandidateCount",
+    "consoleOutputDOMIdentifierReadableCount", "consoleOutputNativeIdentifierReadableCount", "knownAXNodeCount",
+    "knownAXWebAreaCount", "knownAXTabGroupCount", "knownAXTabCount", "knownAXTextEntryCount", "knownConsoleLabelCount",
+    "knownDOMIdentifierReadableCount", "knownNativeIdentifierReadableCount", "knownConsoleMessagesDOMCount", "knownConsolePromptDOMCount",
 }
 UI_AX_STATUSES = {"OBSERVED", "NO_VALUE", "UNSUPPORTED", "API_DISABLED", "CANNOT_COMPLETE", "OTHER_AX_ERROR", "EMPTY", "LIMIT"}
 UI_ENUMS = {
@@ -64,6 +68,8 @@ UI_ENUMS = {
     "consoleTabActionStatus": UI_AX_STATUSES,
     "devToolsStructureMode": {"NOT_IDENTIFIED", "DIRECT_CONSOLE_STRUCTURE", "PANELS_CONTROLS_STRUCTURE"},
     "processSnapshotMode": {"FULL_BUNDLE_PREFILTER", "OWNED_SUBTREE"},
+    "publicConsoleSelectionAction": {"NOT_REQUESTED", "CHROME_CMD_OPTION_J"},
+    "consoleOutputIdentifierSource": {"NOT_OBSERVED", "AX_DOM_IDENTIFIER"},
     "manualAccessibilitySettableStatus": UI_AX_STATUSES,
     "manualAccessibilityOriginalReadStatus": UI_AX_STATUSES | {"TYPE_NOT_BOOLEAN"},
     "manualAccessibilityReadbackStatus": UI_AX_STATUSES | {"TYPE_NOT_BOOLEAN"},
@@ -252,6 +258,8 @@ def parse_report(data, run_id):
             fail("NATIVE_GUI_REPORT_SYMBOLIC_CODE_INVALID")
     if report.get("shortcutCandidate") not in (None, "MCP_CURRENT_CMD_OPTION_I", "MCP_LEGACY_CMD_OPTION_SHIFT_I"):
         fail("NATIVE_GUI_SHORTCUT_NOT_DOCUMENTED_ENUM")
+    if report.get("pageBodyOrNetworkReadScope") not in (None, "NO_PROGRAMMATIC_BODY_OR_NETWORK_PAYLOAD_EXTRACTION"):
+        fail("NATIVE_GUI_EXTRACTION_SCOPE_INVALID")
     ui = report.get("uiDiagnostics", {})
     validate_ui_diagnostics(ui)
     if "windowThumbnailDiagnostic" in report:
@@ -293,7 +301,10 @@ def validate_structure_evidence(value):
     validate_ui_diagnostics(value)
     if (value.get("newOwnedWindowCount") != 1 or value.get("newDevToolsCandidateCount") != 1 or
             value.get("devToolsStructureVerified") is not True or value.get("consolePromptCount") != 1 or
-            value.get("consoleOutputStructureCount") != 1):
+            value.get("consoleOutputStructureCount") != 1 or value.get("consoleOutputIdentifierSource") != "AX_DOM_IDENTIFIER"):
+        fail("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE")
+    if value.get("publicConsoleSelectionRequested") is True and (value.get("publicDevToolsTitleCandidate") is not True or
+            value.get("publicConsoleSelectionAction") != "CHROME_CMD_OPTION_J"):
         fail("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE")
     mode = value.get("devToolsStructureMode")
     if mode == "DIRECT_CONSOLE_STRUCTURE":
@@ -384,11 +395,35 @@ def parse_thumbnail_policy_fixtures(data):
     return value
 
 
+def parse_console_policy_fixtures(data):
+    if type(data) is not bytes or len(data) > 1024:
+        fail("NATIVE_CONSOLE_POLICY_FIXTURE_RECEIPT_INVALID")
+    def pairs(items):
+        value = {}
+        for key, item in items:
+            if key in value:
+                fail("NATIVE_CONSOLE_POLICY_FIXTURE_RECEIPT_INVALID")
+            value[key] = item
+        return value
+    try:
+        value = json.loads(data, object_pairs_hook=pairs)
+    except ProbeError:
+        raise
+    except Exception:
+        fail("NATIVE_CONSOLE_POLICY_FIXTURE_RECEIPT_INVALID")
+    expected = {"schema": "hongai.console-policy-fixtures.v1", "source": "SYNTHETIC_FIXED_FIXTURE",
+                "status": "PASS", "checks": 6, "realConsoleOpened": False}
+    if type(value) is not dict or value != expected or type(value.get("checks")) is not int or value.get("realConsoleOpened") is not False:
+        fail("NATIVE_CONSOLE_POLICY_FIXTURE_RECEIPT_INVALID")
+    return value
+
+
 def validate_thumbnail_diagnostic(value):
-    keys = THUMBNAIL_BOOLEAN_KEYS | {"schema", "status", "code", "scope", "pngWidth", "pngHeight", "pngBytes"}
+    keys = THUMBNAIL_BOOLEAN_KEYS | {"schema", "status", "code", "scope", "contentScope", "pngWidth", "pngHeight", "pngBytes"}
     if type(value) is not dict or set(value) != keys:
         fail("WINDOW_THUMBNAIL_DIAGNOSTIC_FIELDS_INVALID")
     if (value["schema"] != "hongai.owned-window-thumbnail.v1" or value["scope"] != "FRESH_CI_OWNED_SINGLE_WINDOW_TOP_STRIP" or
+            value["contentScope"] != "MAY_INCLUDE_FRESH_UNAUTHENTICATED_PAGE_OR_DOM_TEXT" or
             value["status"] not in {"NOT_CAPTURED", "CAPTURED_TOP_STRIP_ONLY"} or value["code"] not in THUMBNAIL_CODES):
         fail("WINDOW_THUMBNAIL_DIAGNOSTIC_SCOPE_INVALID")
     if any(type(value[key]) is not bool for key in THUMBNAIL_BOOLEAN_KEYS):
@@ -443,7 +478,8 @@ def save_thumbnail_receipt(directory, report):
     if value is None:
         value = {key: False for key in THUMBNAIL_BOOLEAN_KEYS}
         value.update(schema="hongai.owned-window-thumbnail.v1", status="NOT_CAPTURED", code="DIAGNOSTIC_NOT_TRIGGERED",
-                     scope="FRESH_CI_OWNED_SINGLE_WINDOW_TOP_STRIP", pngWidth=0, pngHeight=0, pngBytes=0)
+                     scope="FRESH_CI_OWNED_SINGLE_WINDOW_TOP_STRIP", contentScope="MAY_INCLUDE_FRESH_UNAUTHENTICATED_PAGE_OR_DOM_TEXT",
+                     pngWidth=0, pngHeight=0, pngBytes=0)
     validate_thumbnail_diagnostic(value)
     digest = None
     if value["status"] == "CAPTURED_TOP_STRIP_ONLY":

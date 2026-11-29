@@ -42,6 +42,7 @@ class GuiProbeFixtures(unittest.TestCase):
                                      "newOwnedWindowCount": 1, "newDevToolsCandidateCount": 1,
                                      "devToolsStructureVerified": True, "devToolsStructureMode": "DIRECT_CONSOLE_STRUCTURE",
                                      "consolePromptCount": 1, "consoleOutputStructureCount": 1,
+                                     "consoleOutputIdentifierSource": "AX_DOM_IDENTIFIER",
                                      "manualAccessibilitySettableStatus": "OBSERVED", "manualAccessibilitySettable": True,
                                      "manualAccessibilityOriginalReadStatus": "OBSERVED", "manualAccessibilityOriginalValue": "FALSE",
                                      "manualAccessibilityEnableRequested": True, "manualAccessibilityEnableStatus": "OBSERVED",
@@ -271,6 +272,42 @@ class GuiProbeFixtures(unittest.TestCase):
                    lambda: subject.validate_ui_diagnostics({"rawProcesses": [{"pid": 123, "path": "SYNTHETIC_PRIVATE"}]}))
         self.error("NATIVE_GUI_UI_DIAGNOSTIC_ENUM_INVALID",
                    lambda: subject.validate_ui_diagnostics({"processSnapshotMode": "ALL_HOST_PATHS_CANONICALIZED"}))
+
+    def test_public_console_selection_title_and_action_are_not_readback_evidence(self):
+        report = self.record()
+        report["uiDiagnostics"].update(publicDevToolsTitleCandidate=True, publicConsoleSelectionRequested=True,
+                                       publicConsoleSelectionAction="CHROME_CMD_OPTION_J", consoleOutputStructureCount=0)
+        self.error("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE", lambda: self.parse(report))
+        report["uiDiagnostics"]["consoleOutputStructureCount"] = 1
+        self.assertEqual(self.parse(report)["status"], "READ_ONLY_RENDERER_METADATA_OBSERVED")
+
+    def test_native_identifier_never_substitutes_for_dom_output_identifier(self):
+        report = self.record()
+        report["uiDiagnostics"]["consoleOutputIdentifierSource"] = "NOT_OBSERVED"
+        report["uiDiagnostics"]["consoleOutputNativeIdentifierReadableCount"] = 10
+        self.error("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE", lambda: self.parse(report))
+        self.error("NATIVE_GUI_UI_DIAGNOSTIC_ENUM_INVALID", lambda: subject.validate_ui_diagnostics({"consoleOutputIdentifierSource": "AX_IDENTIFIER"}))
+
+    def test_public_console_action_is_allowlisted_and_requires_owned_title_candidate(self):
+        evidence = self.record()["uiDiagnostics"]
+        evidence.update(publicConsoleSelectionRequested=True, publicConsoleSelectionAction="CHROME_CMD_OPTION_J", publicDevToolsTitleCandidate=False)
+        self.error("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE", lambda: subject.validate_structure_evidence(evidence))
+        self.error("NATIVE_GUI_UI_DIAGNOSTIC_ENUM_INVALID", lambda: subject.validate_ui_diagnostics({"publicConsoleSelectionAction": "TYPE_ARBITRARY_JAVASCRIPT"}))
+
+    def test_known_ui_diagnostics_are_fixed_counts_not_raw_tree_or_page_text(self):
+        subject.validate_ui_diagnostics({"knownAXNodeCount": 50, "knownAXWebAreaCount": 1, "knownAXTextEntryCount": 1,
+                                         "knownConsolePromptDOMCount": 1, "knownConsoleMessagesDOMCount": 1,
+                                         "axTraversalDepthBoundObserved": True})
+        self.error("NATIVE_GUI_UI_DIAGNOSTIC_FIELD_NOT_ALLOWED", lambda: subject.validate_ui_diagnostics({"knownAXLabels": ["SYNTHETIC_PAGE_TEXT"]}))
+        self.error("NATIVE_GUI_EXTRACTION_SCOPE_INVALID", lambda: self.parse({**self.record(), "pageBodyOrNetworkReadScope": "NO_VISUAL_PAGE_TEXT_EVER"}))
+
+    def test_native_console_policy_fixtures_remain_synthetic_not_actual_console_proof(self):
+        value = {"schema": "hongai.console-policy-fixtures.v1", "source": "SYNTHETIC_FIXED_FIXTURE", "status": "PASS", "checks": 6, "realConsoleOpened": False}
+        self.assertEqual(subject.parse_console_policy_fixtures(json.dumps(value).encode()), value)
+        for key, item in (("checks", 5), ("realConsoleOpened", True), ("source", "REAL_CONSOLE")):
+            self.error("NATIVE_CONSOLE_POLICY_FIXTURE_RECEIPT_INVALID",
+                       lambda key=key, item=item: subject.parse_console_policy_fixtures(json.dumps({**value, key: item}).encode()))
+        self.error("NATIVE_CONSOLE_POLICY_FIXTURE_RECEIPT_INVALID", lambda: subject.parse_console_policy_fixtures(b'{"checks":6,"checks":6}'))
 
 
 if __name__ == "__main__":

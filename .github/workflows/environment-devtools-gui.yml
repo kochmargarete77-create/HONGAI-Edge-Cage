@@ -32,6 +32,8 @@ jobs:
           python3 -c 'from pathlib import Path; from run_gui_probe import parse_process_policy_fixtures; parse_process_policy_fixtures(Path("dist/gui-process-policy-fixtures.json").read_bytes())'
           "$fixture_dir/process-policy-fixture" --thumbnail-policy-fixtures >dist/gui-thumbnail-policy-fixtures.json
           python3 -c 'from pathlib import Path; from run_gui_probe import parse_thumbnail_policy_fixtures; parse_thumbnail_policy_fixtures(Path("dist/gui-thumbnail-policy-fixtures.json").read_bytes())'
+          "$fixture_dir/process-policy-fixture" --console-policy-fixtures >dist/gui-console-policy-fixtures.json
+          python3 -c 'from pathlib import Path; from run_gui_probe import parse_console_policy_fixtures; parse_console_policy_fixtures(Path("dist/gui-console-policy-fixtures.json").read_bytes())'
       - name: Use normal signed official client and current broker permissions
         shell: bash
         run: |
