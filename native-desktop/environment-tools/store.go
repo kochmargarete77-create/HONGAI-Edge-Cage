@@ -12,6 +12,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 )
 
@@ -29,16 +30,18 @@ type Request struct {
 	ServerNames []string `json:"serverNames"`
 }
 type Receipt struct {
-	Version         int    `json:"version"`
-	ConfigFile      string `json:"configFile"`
-	BeforeSHA       string `json:"beforeSha256"`
-	AfterSHA        string `json:"afterSha256"`
-	PolicySHA       string `json:"policySha256"`
-	Stage           string `json:"stage"`
-	WrappedServers  int    `json:"wrappedServers"`
-	ConfigCommitted bool   `json:"configCommitted"`
-	RuntimeFile     string `json:"runtimeFile"`
-	RuntimeSHA      string `json:"runtimeSha256"`
+	Version         int               `json:"version"`
+	ConfigFile      string            `json:"configFile"`
+	BeforeSHA       string            `json:"beforeSha256"`
+	AfterSHA        string            `json:"afterSha256"`
+	PolicySHA       string            `json:"policySha256"`
+	Stage           string            `json:"stage"`
+	WrappedServers  int               `json:"wrappedServers"`
+	ConfigCommitted bool              `json:"configCommitted"`
+	RuntimeFile     string            `json:"runtimeFile"`
+	RuntimeSHA      string            `json:"runtimeSha256"`
+	ServerNames     []string          `json:"serverNames,omitempty"`
+	BindingSHA256   map[string]string `json:"bindingSha256,omitempty"`
 }
 
 func copyRuntime(source, target string) (string, error) {
@@ -293,12 +296,210 @@ func commandBinding(node map[string]any, policy Policy) (Binding, error) {
 	return Binding{Version: 1, Program: program, Args: args, Env: env, Policy: policy}, nil
 }
 
+// Selection is an exact JSON key set. Sorting must not trim, case-fold or
+// otherwise rename customer keys, and duplicates never imply extra coverage.
+func normalizedMCPSelection(names []string) ([]string, error) {
+	if len(names) == 0 || len(names) > 64 {
+		return nil, errors.New("EXPLICIT_SERVER_SELECTION_REQUIRED")
+	}
+	result := append([]string(nil), names...)
+	sort.Strings(result)
+	for i, name := range result {
+		if name == "" {
+			return nil, errors.New("EXPLICIT_SERVER_SELECTION_REQUIRED")
+		}
+		if i > 0 && result[i-1] == name {
+			return nil, errors.New("DUPLICATE_SERVER_SELECTION")
+		}
+	}
+	return result, nil
+}
+
+func sameMCPSelection(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func plainMCPInstallPath(actual, expected string, directory bool) bool {
+	if !filepath.IsAbs(actual) || filepath.Clean(actual) != actual || !samePath(actual, expected) {
+		return false
+	}
+	if _, err := realPath(actual, directory); err != nil {
+		return false
+	}
+	info, err := os.Lstat(actual)
+	approved, expectedError := os.Lstat(expected)
+	if err != nil || expectedError != nil || !os.SameFile(info, approved) || !plainMCPInstallObject(info) || !plainMCPInstallObject(approved) {
+		return false
+	}
+	return true
+}
+
+// Both installed and pending-receipt reuse take this read-only path. Old v1
+// receipts lack per-server binding digests: their complete active selection and
+// each upstream binding require proof from exact wrappers and the intact,
+// encrypted original configuration. Count or matching policy alone is no proof.
+func verifyInstalledMCP(root, configPath string, current []byte, servers map[string]any, r *Receipt, selected []string, policySHA string) error {
+	if r == nil || r.Version != 1 || !samePath(r.ConfigFile, configPath) || r.AfterSHA != digest(current) || r.PolicySHA != policySHA {
+		return errors.New("EXISTING_INSTALLATION_OR_POLICY_CHANGED_REVIEW_NO_OVERWRITE")
+	}
+	id := strings.TrimPrefix(filepath.Base(r.Stage), "revision-")
+	if !filepath.IsAbs(r.Stage) || filepath.Clean(r.Stage) != r.Stage || !samePath(filepath.Dir(r.Stage), root) ||
+		filepath.Base(r.Stage) != "revision-"+id || len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" ||
+		r.WrappedServers < 1 || r.WrappedServers > 64 {
+		return errors.New("MCP_INSTALLATION_INTEGRITY_REVIEW_REQUIRED")
+	}
+	if !plainMCPInstallPath(filepath.Dir(r.Stage), root, true) || !plainMCPInstallPath(r.Stage, r.Stage, true) {
+		return errors.New("MCP_INSTALLATION_INTEGRITY_REVIEW_REQUIRED")
+	}
+	runtimeName := "hongai-tools"
+	if runtime.GOOS == "windows" {
+		runtimeName += ".exe"
+	}
+	if !plainMCPInstallPath(r.RuntimeFile, filepath.Join(r.Stage, runtimeName), false) || len(r.RuntimeSHA) != 64 || strings.Trim(r.RuntimeSHA, "0123456789abcdef") != "" {
+		return errors.New("MCP_INSTALLED_RUNTIME_REVIEW_REQUIRED")
+	}
+	actual, e := readRuntimeBytes(r.RuntimeFile)
+	if e != nil || digest(actual) != r.RuntimeSHA {
+		return errors.New("MCP_INSTALLED_RUNTIME_REVIEW_REQUIRED")
+	}
+	// The original spelling is part of DPAPI/AEAD context. Its real parent has
+	// already been checked as the same approved root; do not re-key it from the
+	// casing of a repeated Windows request.
+	boundRoot := filepath.Dir(r.Stage)
+	legacy := r.BindingSHA256 == nil
+	var originalServers map[string]any
+	if legacy {
+		backupPath := filepath.Join(r.Stage, "original-config.protected")
+		if !plainMCPInstallPath(backupPath, backupPath, false) {
+			return errors.New("MCP_LEGACY_BINDING_PROOF_REVIEW_REQUIRED")
+		}
+		backup, e := readSmall(backupPath)
+		if e != nil {
+			return errors.New("MCP_LEGACY_BINDING_PROOF_REVIEW_REQUIRED")
+		}
+		original, e := platformOpen(backup, boundRoot)
+		if e != nil || digest(original) != r.BeforeSHA {
+			return errors.New("MCP_LEGACY_BINDING_PROOF_REVIEW_REQUIRED")
+		}
+		configuration, e := parseObject(original)
+		if e != nil {
+			return errors.New("MCP_LEGACY_BINDING_PROOF_REVIEW_REQUIRED")
+		}
+		var ok bool
+		originalServers, ok = configuration["mcpServers"].(map[string]any)
+		if !ok {
+			return errors.New("MCP_LEGACY_BINDING_PROOF_REVIEW_REQUIRED")
+		}
+	} else if len(r.BindingSHA256) != r.WrappedServers {
+		return errors.New("MCP_RECORDED_BINDING_DIGESTS_REVIEW_REQUIRED")
+	}
+	var found []string
+	provedBindingHashes := make(map[string]string)
+	for name, raw := range servers {
+		node, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		command, ok := node["command"].(string)
+		if !ok || !samePath(command, r.RuntimeFile) {
+			continue
+		}
+		args, ok := node["args"].([]any)
+		bindingFile := filepath.Join(r.Stage, digest([]byte(name))+".binding")
+		if !ok || len(args) != 5 || args[0] != "bridge" || args[1] != "--binding" || args[3] != "--data-root" {
+			return errors.New("MCP_INSTALLED_WRAPPER_REVIEW_REQUIRED")
+		}
+		bindingArg, bindingOK := args[2].(string)
+		rootArg, rootOK := args[4].(string)
+		if !bindingOK || !rootOK || !plainMCPInstallPath(command, r.RuntimeFile, false) ||
+			!plainMCPInstallPath(bindingArg, bindingFile, false) || rootArg != boundRoot || !plainMCPInstallPath(rootArg, boundRoot, true) {
+			return errors.New("MCP_INSTALLED_WRAPPER_REVIEW_REQUIRED")
+		}
+		if _, exists := node["env"]; exists {
+			return errors.New("MCP_INSTALLED_WRAPPER_REVIEW_REQUIRED")
+		}
+		// Hash and decrypt the same bounded snapshot, not a second path open.
+		sealed, e := readSmall(bindingArg)
+		if e != nil {
+			return errors.New("MCP_INSTALLED_BINDING_REVIEW_REQUIRED")
+		}
+		sealedSHA := digest(sealed)
+		if !legacy {
+			expected, ok := r.BindingSHA256[name]
+			if !ok || len(expected) != 64 || strings.Trim(expected, "0123456789abcdef") != "" || expected != sealedSHA {
+				return errors.New("MCP_INSTALLED_BINDING_DIGEST_REVIEW_REQUIRED")
+			}
+		}
+		plain, e := platformOpen(sealed, boundRoot)
+		var binding Binding
+		if e != nil || json.Unmarshal(plain, &binding) != nil || binding.Version != 1 || !filepath.IsAbs(binding.Program) {
+			return errors.New("MCP_INSTALLED_BINDING_REVIEW_REQUIRED")
+		}
+		if _, e = newFilter(binding.Policy); e != nil {
+			return errors.New("MCP_INSTALLED_BINDING_POLICY_REVIEW_REQUIRED")
+		}
+		bindingPolicy, e := json.Marshal(binding.Policy)
+		if e != nil || digest(bindingPolicy) != policySHA {
+			return errors.New("MCP_INSTALLED_BINDING_POLICY_REVIEW_REQUIRED")
+		}
+		if legacy {
+			originalNode, ok := originalServers[name].(map[string]any)
+			if !ok {
+				return errors.New("MCP_LEGACY_BINDING_PROOF_REVIEW_REQUIRED")
+			}
+			// Legacy proof necessarily requires the recorded original upstream
+			// to remain resolvable. Do not guess a replacement from its basename.
+			expected, e := commandBinding(originalNode, binding.Policy)
+			if e != nil {
+				return errors.New("MCP_LEGACY_BINDING_PROOF_REVIEW_REQUIRED")
+			}
+			expectedJSON, e := json.Marshal(expected)
+			actualJSON, actualError := json.Marshal(binding)
+			if e != nil || actualError != nil || digest(expectedJSON) != digest(actualJSON) {
+				return errors.New("MCP_LEGACY_BINDING_PROOF_REVIEW_REQUIRED")
+			}
+		}
+		provedBindingHashes[name] = sealedSHA
+		found = append(found, name)
+	}
+	sort.Strings(found)
+	if len(found) != r.WrappedServers || !sameMCPSelection(found, selected) {
+		return errors.New("EXISTING_SERVER_SELECTION_CHANGED_REVIEW_NO_OVERWRITE")
+	}
+	if r.ServerNames != nil {
+		recorded, e := normalizedMCPSelection(r.ServerNames)
+		if e != nil || !sameMCPSelection(recorded, found) {
+			return errors.New("MCP_RECORDED_SELECTION_REVIEW_REQUIRED")
+		}
+	}
+	// Do not call an earlier snapshot current after decrypting/checking payloads.
+	// This does not claim to lock out unrelated editors of the official config.
+	last, e := readSmall(configPath)
+	if e != nil || digest(last) != r.AfterSHA {
+		return errors.New("CONFIG_CHANGED_DURING_INSTALL_VERIFICATION_NOT_REPLACED")
+	}
+	// This is only an in-memory result. Normal legacy ALREADY_INSTALLED remains
+	// read-only; successful pending recovery persists the newly proved metadata.
+	r.ServerNames = append([]string(nil), selected...)
+	r.BindingSHA256 = provedBindingHashes
+	return nil
+}
+
 func install(request Request, self string) (map[string]any, error) {
 	if e := assertCustomerIdentity(); e != nil {
 		return nil, e
 	}
-	if len(request.ServerNames) == 0 || len(request.ServerNames) > 64 {
-		return nil, errors.New("EXPLICIT_SERVER_SELECTION_REQUIRED")
+	selectedNames, e := normalizedMCPSelection(request.ServerNames)
+	if e != nil {
+		return nil, e
 	}
 	configPath, e := realPath(request.ConfigFile, false)
 	if e != nil {
@@ -320,6 +521,19 @@ func install(request Request, self string) (map[string]any, error) {
 	if e != nil {
 		return nil, e
 	}
+	config, e := parseObject(before)
+	if e != nil {
+		return nil, e
+	}
+	servers, ok := config["mcpServers"].(map[string]any)
+	if !ok {
+		return nil, errors.New("EXISTING_MCP_SERVERS_REQUIRED_NO_INVENTED_TOOLS")
+	}
+	for _, name := range selectedNames {
+		if _, ok := servers[name].(map[string]any); !ok {
+			return nil, errors.New("SELECTED_SERVER_NOT_FOUND")
+		}
+	}
 	var policy Policy
 	if e = decodeFile(request.PolicyFile, &policy); e != nil {
 		return nil, e
@@ -330,51 +544,43 @@ func install(request Request, self string) (map[string]any, error) {
 	policyJSON, _ := json.Marshal(policy)
 	receiptPath := filepath.Join(root, "installation.json")
 	pending := filepath.Join(root, "installation.pending.json")
-	if _, e = os.Stat(receiptPath); e == nil {
+	if _, e = os.Lstat(receiptPath); e == nil {
 		var r Receipt
 		if e = decodeFile(receiptPath, &r); e != nil {
 			return nil, e
 		}
-		if r.ConfigFile == configPath && r.AfterSHA == digest(before) && r.PolicySHA == digest(policyJSON) {
-			return map[string]any{"phase": "ALREADY_INSTALLED", "wrappedServers": r.WrappedServers, "loginStateChanged": false, "hostNetworkChanged": false}, nil
+		if !r.ConfigCommitted {
+			return nil, errors.New("MCP_INSTALLATION_INTEGRITY_REVIEW_REQUIRED")
 		}
-		return nil, errors.New("EXISTING_INSTALLATION_OR_POLICY_CHANGED_REVIEW_NO_OVERWRITE")
+		if e = verifyInstalledMCP(root, configPath, before, servers, &r, selectedNames, digest(policyJSON)); e != nil {
+			return nil, e
+		}
+		return map[string]any{"phase": "ALREADY_INSTALLED", "wrappedServers": r.WrappedServers, "loginStateChanged": false, "hostNetworkChanged": false}, nil
+	} else if !os.IsNotExist(e) {
+		return nil, errors.New("MCP_INSTALLATION_RECEIPT_UNREADABLE")
 	}
-	if _, e = os.Stat(pending); e == nil {
+	if _, e = os.Lstat(pending); e == nil {
 		var r Receipt
 		if e = decodeFile(pending, &r); e != nil {
 			return nil, e
 		}
-		if r.ConfigFile == configPath && r.AfterSHA == digest(before) && r.PolicySHA == digest(policyJSON) {
-			r.ConfigCommitted = true
-			b, _ := json.MarshalIndent(r, "", "  ")
-			if e = atomicReplace(receiptPath, b); e != nil {
-				return nil, e
-			}
-			os.Remove(pending)
-			return map[string]any{"phase": "INSTALLED_RECEIPT_RECOVERED", "wrappedServers": r.WrappedServers, "loginStateChanged": false, "hostNetworkChanged": false}, nil
+		if e = verifyInstalledMCP(root, configPath, before, servers, &r, selectedNames, digest(policyJSON)); e != nil {
+			return nil, e
 		}
-		return nil, errors.New("PREPARED_INSTALLATION_REQUIRES_REVIEW_NO_AUTOMATIC_RESET")
-	}
-	config, e := parseObject(before)
-	if e != nil {
-		return nil, e
-	}
-	servers, ok := config["mcpServers"].(map[string]any)
-	if !ok {
-		return nil, errors.New("EXISTING_MCP_SERVERS_REQUIRED_NO_INVENTED_TOOLS")
+		r.ConfigCommitted = true
+		r.ServerNames = selectedNames
+		b, _ := json.MarshalIndent(r, "", "  ")
+		if e = atomicReplace(receiptPath, b); e != nil {
+			return nil, e
+		}
+		os.Remove(pending)
+		return map[string]any{"phase": "INSTALLED_RECEIPT_RECOVERED", "wrappedServers": r.WrappedServers, "loginStateChanged": false, "hostNetworkChanged": false}, nil
+	} else if !os.IsNotExist(e) {
+		return nil, errors.New("MCP_PENDING_RECEIPT_UNREADABLE")
 	}
 	bindings := map[string]Binding{}
-	selected := map[string]bool{}
-	for _, name := range request.ServerNames {
-		if selected[name] {
-			return nil, errors.New("DUPLICATE_SERVER_SELECTION")
-		}
-		selected[name] = true
-		node, ok := servers[name].(map[string]any)
-		if !ok {
-			return nil, errors.New("SELECTED_SERVER_NOT_FOUND")
-		}
+	for _, name := range selectedNames {
+		node := servers[name].(map[string]any)
 		b, e := commandBinding(node, policy)
 		if e != nil {
 			return nil, e
@@ -404,6 +610,7 @@ func install(request Request, self string) (map[string]any, error) {
 	if e = writeNew(filepath.Join(stage, "original-config.protected"), backup); e != nil {
 		return nil, e
 	}
+	bindingHashes := make(map[string]string, len(bindings))
 	for name, binding := range bindings {
 		plain, _ := json.Marshal(binding)
 		sealed, e := platformSeal(plain, root)
@@ -414,6 +621,7 @@ func install(request Request, self string) (map[string]any, error) {
 		if e = writeNew(bindingFile, sealed); e != nil {
 			return nil, e
 		}
+		bindingHashes[name] = digest(sealed)
 		node := servers[name].(map[string]any)
 		node["command"] = installedRuntime
 		node["args"] = []string{"bridge", "--binding", bindingFile, "--data-root", root}
@@ -423,7 +631,7 @@ func install(request Request, self string) (map[string]any, error) {
 	if e != nil {
 		return nil, e
 	}
-	r := Receipt{Version: 1, ConfigFile: configPath, BeforeSHA: digest(before), AfterSHA: digest(after), PolicySHA: digest(policyJSON), Stage: stage, WrappedServers: len(bindings), ConfigCommitted: false, RuntimeFile: installedRuntime, RuntimeSHA: runtimeSHA}
+	r := Receipt{Version: 1, ConfigFile: configPath, BeforeSHA: digest(before), AfterSHA: digest(after), PolicySHA: digest(policyJSON), Stage: stage, WrappedServers: len(bindings), ConfigCommitted: false, RuntimeFile: installedRuntime, RuntimeSHA: runtimeSHA, ServerNames: selectedNames, BindingSHA256: bindingHashes}
 	journal, _ := json.MarshalIndent(r, "", "  ")
 	if e = writeNew(pending, journal); e != nil {
 		return nil, e

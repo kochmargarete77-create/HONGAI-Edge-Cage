@@ -62,6 +62,20 @@ network kill switch, Claude installer, or account-safety certification.
 - Installation changes only a selected MCP configuration, with an encrypted
   byte-identical backup. Repeat installation is idempotent. Restore refuses to
   overwrite configuration changed by the customer after installation.
+- Repeated installation and interrupted-receipt recovery verify the exact
+  selected server set, registered runtime bytes, actual wrapper arguments,
+  decryptable bindings and their policy. Missing or altered payloads return a
+  fixed review-required error instead of reporting success. Existing valid
+  receipts remain reusable. Each new receipt records a sealed-binding digest for
+  each selected server. An older receipt without these digests needs its intact
+  protected original-config backup: its hash and the corresponding original
+  local command, arguments and environment must prove the binding identity.
+  If the original command is no longer resolvable, reuse requires review rather
+  than guessing. A changed installer source is not mistaken for a
+  changed installed runtime. Keep the original encrypted-root spelling.
+  Do not bypass these errors by deleting receipts, protected bindings, recovery
+  data, Keychain entries or Claude login data. These checks are installation-time
+  observations, not continuous process or network enforcement.
 - The executable is copied to a stable owned revision before the configuration is
   committed. Deleting the temporary download/extraction folder does not break the
   installed server entry. Recovery copies remain after restoring configuration.
