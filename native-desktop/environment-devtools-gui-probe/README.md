@@ -98,7 +98,7 @@ GUI6 的单窗条带已实际显示 `Developer Tools`，当前为 Elements 面�
 - 强验收保持：唯一实际输入窗口与 prompt、每次事件前的 PID/启动时刻/路径和焦点复核、提交前不存在的分段 nonce、提交后明确输出区的完整 JSON、白名单 origin/顶层/未登录路由、第二 nonce 同窗口确认及精确清理。若仍失败，条带只作诊断，不改变 Stage1 结论。
 - 当前仍只允许一个新候选窗口。若后续实际出现两个 DevTools，必须另外设计逐窗的独立只读 origin 取证并唯一归属内容 renderer；这一轮未实现该扩展，绝不任选一个或按标题 URL 断定主内容。
 
-原生 CI 同一源提供 `--console-policy-fixtures`，当前12项合成标题/DOM 属性及深度/剪枝政策反例，固定 `realConsoleOpened=false`。本轮所有原生硬件、helper/MCP、账号业务、首次启动及完整环境覆盖仍 false；不把 Console 局部读回候选提升为全原生接入。
+原生 CI 同一源提供 `--console-policy-fixtures`，当前18项合成标题/DOM 属性、深度/剪枝及 prompt 选择政策反例，固定 `realConsoleOpened=false`。本轮所有原生硬件、helper/MCP、账号业务、首次启动及完整环境覆盖仍 false；不把 Console 局部读回候选提升为全原生接入。
 
 ## GUI7 深度截断证据后的单轮修复
 
@@ -111,6 +111,18 @@ GUI7 实测只有22个已遍历节点，却触及深12边界，已有 WebArea �
 - 双 nonce、明确输出上下文、origin/顶层/未登录路由、同窗确认及精确清理保持；全部环境/硬件/身份覆写保持未实现、未执行。本轮只进行这一次有证据的兼容修复，仍不成立就记录具体边界，不继续猜键或降低证据。
 
 原生12项 Console 政策 fixture 中新增对共享生产函数的深度31/32边界、12层仍可继续、正文剪枝、TabGroup/radio/tab/普通Group不误剪，以及唯一Console/同伴组合的反例。它们不是实际控件或官方客户端读回证明；真实操作仍须这轮 CI 单独验收。
+
+## GUI8 实际 Console 选中后的 DOM prompt 适配
+
+GUI8 已实际显示 Console 选中，动作选中态为 true，观察到唯一 `console-prompt` DOM 标识、唯一 `console-messages` 标识及一个文本输入角色。旧实现却只用 TextArea/Field 的英文 Title/Description 判断 prompt，导致零匹配；动作成功仍没有元数据读回。
+
+- [ConsoleView 源码](https://github.com/ChromeDevTools/devtools-frontend/blob/main/front_end/panels/console/ConsoleView.ts) 将 `console-prompt` 包裹元素置于 `console-messages` 中；[ConsolePrompt 源码](https://github.com/ChromeDevTools/devtools-frontend/blob/main/front_end/panels/console/ConsolePrompt.ts) 在其内部构建 CodeMirror 编辑器及 eager preview。新实现据此只接受精确 `AXDOMIdentifier=console-prompt`，不把英文 label 或 AXIdentifier 当锚点。
+- 同一 owned 窗口内先找锚点，遇到锚点不在外层继续展开；再从该锚点相对深度零、有界扫描其子树。两段合计共享512个节点，均最多32层、原阶段/消息时限。子树读取失败、层级/节点截断、外层或嵌套锚点重复都只诊断，不能输入。
+- 锚点下必须只有一个 AXTextArea/AXTextField 角色，且 enabled=true，再逆向核对编辑器→锚点→同一窗口祖先与本轮进程归属。只称**可聚焦文本输入候选**；AXValue 可设置性单列只读诊断，不把它与键盘可编辑能力等同。输入前仍需原有 Focus 写入及实际焦点精确读回，最后以真实 nonce 执行结果作采用证据。找不到唯一候选则不输内容。
+- 输出区域仍须从该输入候选的祖先中，以明确 `AXDOMIdentifier=console-messages` 证明，祖先链最多32层。实际结果读取排除整个已确认 DOM prompt 包裹，连同内部编辑器和 eager preview 一并排除；不再只排除编辑器节点，不扫描全页或任意窗口 marker。
+- 新增固定锚点/输入角色/完整性/祖先状态和计数，不输出编辑器内容或标签原文。两次 nonce、提交前结果不存在、实际输出上下文、origin/顶层/未登录路由及同窗确认保持；未读回仍全部 false，没有环境覆写。
+
+共享生产判据新增6个 native 合成反例：精确 DOM 锚点与 native id 不混同、输入角色限制、锚点0/2拒绝、输入0/2及未启用拒绝、不完整范围/祖先不符拒绝。Console 政策检查现为18项，加原12进程/8裁剪检查，共38项 native 合成检查；它们不代表实际官方 Console 元数据已经读回。
 
 输出 schema `hongai.official-devtools-gui-probe.v1`。`settingsWritten`、`devToolsOpened`、`targetIdentified`、`metadataReadbackAccepted`、`cleanupVerified` 分开。成功状态仅 `READ_ONLY_RENDERER_METADATA_OBSERVED`；原生硬件/helper/MCP/账号业务/首次启动覆盖/完整环境始终 false。本探针仅用于官方客户端兼容和只读诊断，不进行或规划 Sensors/Protocol Monitor 时区、locale、hardware 或地区覆写，不开展伪造设备身份或让签名客户端采用虚假环境信号的实验。`restored=false` 不表示已完成任何环境覆写的复原。
 

@@ -491,20 +491,136 @@ static void Text(NSString *text) {
         Pause(0.01);
     }
 }
-static AXUIElementRef ConsolePrompt(AXUIElementRef window) {
-    NSUInteger count = 0; AXUIElementRef selected = NULL;
-    for (id value in Walk(window)) {
-        AXUIElementRef entry = (__bridge AXUIElementRef)value;
-        NSString *role = AXString(entry, kAXRoleAttribute, 80);
-        if (![role isEqualToString:@"AXTextArea"] && ![role isEqualToString:@"AXTextField"]) continue;
-        NSString *description = AXString(entry, kAXDescriptionAttribute, 256);
-        NSString *title = AXString(entry, kAXTitleAttribute, 256);
-        if ([description isEqualToString:@"Console prompt"] || [title isEqualToString:@"Console prompt"]) {
-            count++; selected = entry;
+static BOOL ConsolePromptDOMIdentifier(NSString *domIdentifier, NSString *nativeIdentifier) {
+    (void)nativeIdentifier;
+    return [domIdentifier isEqualToString:@"console-prompt"];
+}
+static BOOL ConsoleInputRole(NSString *role) {
+    return [role isEqualToString:@"AXTextArea"] || [role isEqualToString:@"AXTextField"];
+}
+static BOOL PromptCandidatePolicy(NSUInteger anchors, NSUInteger inputRoles, NSUInteger enabledInputs, BOOL complete, BOOL ancestry) {
+    return anchors == 1 && inputRoles == 1 && enabledInputs == 1 && complete && ancestry;
+}
+static NSArray *PromptScopeChildren(AXUIElementRef element, BOOL *complete) {
+    RequireAXOwner(element); AXUIElementSetMessagingTimeout(element, 0.2f);
+    CFIndex count = 0;
+    AXError error = AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute, &count);
+    // An unsupported/unset children relation describes an AX leaf. Permission,
+    // stale-object and transport failures are not silently counted as empty.
+    if (error == kAXErrorAttributeUnsupported || error == kAXErrorNoValue) return @[];
+    if (error != kAXErrorSuccess || count < 0 || count > 512) { *complete = NO; return @[]; }
+    NSMutableArray *children = [NSMutableArray array];
+    for (CFIndex start = 0; start < count; start += 64) {
+        Check(); CFArrayRef page = NULL;
+        if (AXUIElementCopyAttributeValues(element, kAXChildrenAttribute, start, MIN((CFIndex)64, count - start), &page) != kAXErrorSuccess || !page) {
+            *complete = NO; return @[];
         }
+        for (id child in (__bridge NSArray *)page) {
+            if (CFGetTypeID((__bridge CFTypeRef)child) != AXUIElementGetTypeID()) *complete = NO;
+            else [children addObject:child];
+        }
+        CFRelease(page);
     }
-    UIDiagnostics[@"consolePromptCount"] = @(count);
-    return count == 1 && selected ? (AXUIElementRef)CFRetain(selected) : NULL;
+    if (children.count != (NSUInteger)count) *complete = NO;
+    return children;
+}
+static BOOL HasPromptAncestor(AXUIElementRef element, AXUIElementRef expected, AXUIElementRef window) {
+    id cursor = (__bridge id)element;
+    for (NSUInteger depth = 0; depth < 32 && cursor; depth++) {
+        if (CFGetTypeID((__bridge CFTypeRef)cursor) != AXUIElementGetTypeID()) return NO;
+        AXUIElementRef current = (__bridge AXUIElementRef)cursor;
+        RequireAXOwner(current);
+        if (CFEqual(current, expected)) return YES;
+        if (CFEqual(current, window)) return NO;
+        cursor = AX(current, kAXParentAttribute);
+    }
+    return NO;
+}
+static AXUIElementRef ConsolePrompt(AXUIElementRef window, AXUIElementRef *anchorOut) {
+    *anchorOut = NULL;
+    UIDiagnostics[@"consolePromptCount"] = @0;
+    UIDiagnostics[@"consolePromptAnchorSource"] = @"NOT_OBSERVED";
+    UIDiagnostics[@"consolePromptDOMScopeComplete"] = @NO;
+    UIDiagnostics[@"consolePromptAncestryVerified"] = @NO;
+    UIDiagnostics[@"consolePromptSelectionStatus"] = @"SEARCH_INCOMPLETE";
+    for (NSString *key in @[@"consolePromptScopeNodeCount", @"consolePromptDOMAnchorCount", @"consolePromptInputRoleCount", @"consolePromptEnabledInputCount"])
+        UIDiagnostics[key] = @0;
+    [UIDiagnostics removeObjectForKey:@"consolePromptValueSettableStatus"];
+    [UIDiagnostics removeObjectForKey:@"consolePromptValueSettable"];
+    NSUInteger visited = 0;
+    BOOL complete = YES;
+    NSMutableArray *anchors = [NSMutableArray array];
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:@{@"element": (__bridge id)window, @"depth": @0}];
+    for (NSUInteger index = 0; index < queue.count; index++) {
+        Check(); if (++visited > 512) { complete = NO; break; }
+        UIDiagnostics[@"consolePromptScopeNodeCount"] = @(visited);
+        AXUIElementRef element = (__bridge AXUIElementRef)queue[index][@"element"];
+        NSString *identifier = AXString(element, CFSTR("AXDOMIdentifier"), 128);
+        if (ConsolePromptDOMIdentifier(identifier, nil)) {
+            [anchors addObject:(__bridge id)element];
+            continue; // Search its subtree separately at relative depth zero.
+        }
+        NSArray *children = PromptScopeChildren(element, &complete);
+        NSUInteger depth = [queue[index][@"depth"] unsignedIntegerValue];
+        if (!AXMayDescend(depth)) { if (children.count) complete = NO; continue; }
+        for (id child in children) {
+            [queue addObject:@{@"element": child, @"depth": @(depth + 1)}];
+            if (queue.count > 512) { complete = NO; break; }
+        }
+        if (queue.count > 512) break;
+    }
+    UIDiagnostics[@"consolePromptDOMAnchorCount"] = @(anchors.count);
+    if (!complete || anchors.count != 1) {
+        UIDiagnostics[@"consolePromptSelectionStatus"] = !complete ? @"SEARCH_INCOMPLETE" : anchors.count ? @"ANCHOR_NOT_UNIQUE" : @"ANCHOR_NOT_OBSERVED";
+        return NULL;
+    }
+    AXUIElementRef anchor = (__bridge AXUIElementRef)anchors[0];
+    UIDiagnostics[@"consolePromptAnchorSource"] = @"AX_DOM_IDENTIFIER";
+    NSUInteger inputRoles = 0, enabledInputs = 0, totalAnchors = 1; id selected = nil;
+    NSUInteger windowVisited = visited;
+    queue = [NSMutableArray arrayWithObject:@{@"element": (__bridge id)anchor, @"depth": @0}];
+    for (NSUInteger index = 0; index < queue.count; index++) {
+        Check(); if (++visited > 512) { complete = NO; break; }
+        UIDiagnostics[@"consolePromptScopeNodeCount"] = @(visited);
+        AXUIElementRef element = (__bridge AXUIElementRef)queue[index][@"element"];
+        if (!CFEqual(element, anchor) && ConsolePromptDOMIdentifier(AXString(element, CFSTR("AXDOMIdentifier"), 128), nil)) totalAnchors++;
+        if (ConsoleInputRole(AXString(element, kAXRoleAttribute, 80))) {
+            inputRoles++;
+            id enabled = AX(element, kAXEnabledAttribute);
+            if (enabled && CFGetTypeID((__bridge CFTypeRef)enabled) == CFBooleanGetTypeID() && [enabled boolValue]) {
+                enabledInputs++; selected = (__bridge id)element;
+            }
+        }
+        NSArray *children = PromptScopeChildren(element, &complete);
+        NSUInteger depth = [queue[index][@"depth"] unsignedIntegerValue];
+        if (!AXMayDescend(depth)) { if (children.count) complete = NO; continue; }
+        for (id child in children) {
+            [queue addObject:@{@"element": child, @"depth": @(depth + 1)}];
+            if (queue.count + windowVisited > 512) { complete = NO; break; }
+        }
+        if (queue.count + windowVisited > 512) break;
+    }
+    BOOL ancestry = selected && HasPromptAncestor((__bridge AXUIElementRef)selected, anchor, window) && HasPromptAncestor(anchor, window, window);
+    UIDiagnostics[@"consolePromptInputRoleCount"] = @(inputRoles);
+    UIDiagnostics[@"consolePromptDOMAnchorCount"] = @(totalAnchors);
+    UIDiagnostics[@"consolePromptEnabledInputCount"] = @(enabledInputs);
+    UIDiagnostics[@"consolePromptDOMScopeComplete"] = B(complete);
+    UIDiagnostics[@"consolePromptAncestryVerified"] = B(ancestry);
+    if (!PromptCandidatePolicy(totalAnchors, inputRoles, enabledInputs, complete, ancestry)) {
+        UIDiagnostics[@"consolePromptSelectionStatus"] = !complete ? @"EDITOR_SCOPE_INCOMPLETE" : totalAnchors != 1 ? @"ANCHOR_NOT_UNIQUE" : inputRoles != 1 ? @"EDITOR_NOT_UNIQUE" :
+            enabledInputs != 1 ? @"EDITOR_DISABLED_OR_UNKNOWN" : @"EDITOR_ANCESTRY_UNVERIFIED";
+        return NULL;
+    }
+    AXUIElementRef editor = (__bridge AXUIElementRef)selected;
+    RequireAXOwner(editor);
+    Boolean valueSettable = false;
+    AXError settable = AXUIElementIsAttributeSettable(editor, kAXValueAttribute, &valueSettable);
+    UIDiagnostics[@"consolePromptValueSettableStatus"] = AXStatus(settable);
+    UIDiagnostics[@"consolePromptValueSettable"] = B(settable == kAXErrorSuccess && valueSettable);
+    UIDiagnostics[@"consolePromptSelectionStatus"] = @"FOCUSABLE_INPUT_CANDIDATE";
+    UIDiagnostics[@"consolePromptCount"] = @1;
+    *anchorOut = (AXUIElementRef)CFRetain(anchor);
+    return (AXUIElementRef)CFRetain(editor);
 }
 static BOOL ConsoleMessagesDOMIdentifier(NSString *domIdentifier, NSString *nativeIdentifier) {
     (void)nativeIdentifier; // Explicitly not a fallback for DOM identity.
@@ -514,7 +630,7 @@ static AXUIElementRef OutputContainer(AXUIElementRef prompt, AXUIElementRef wind
     AXUIElementRef cursor = (AXUIElementRef)CFRetain(prompt);
     NSUInteger domReadable = 0, nativeReadable = 0;
     UIDiagnostics[@"consoleOutputIdentifierSource"] = @"NOT_OBSERVED";
-    for (NSUInteger depth = 0; depth < 10; depth++) {
+    for (NSUInteger depth = 0; depth < 32; depth++) {
         if (CFEqual(cursor, window)) break; // Do not search outside this new owned window.
         NSString *identifier = AXString(cursor, CFSTR("AXDOMIdentifier"), 128);
         // Chromium's AXDOMIdentifier getter maps HTML id. Native AXIdentifier
@@ -572,11 +688,13 @@ static BOOL VerifyDevToolsStructure(AXUIElementRef window) {
         UIDiagnostics[key] = NSNull.null;
     // After the public Console action, actual prompt/output is the proof.
     // Do not require an English Panels group or toolbar mapping first.
-    AXUIElementRef prompt = ConsolePrompt(window);
+    AXUIElementRef promptAnchor = NULL;
+    AXUIElementRef prompt = ConsolePrompt(window, &promptAnchor);
     AXUIElementRef output = prompt ? OutputContainer(prompt, window) : NULL;
     BOOL direct = prompt && output;
     if (output) CFRelease(output);
     if (prompt) CFRelease(prompt);
+    if (promptAnchor) CFRelease(promptAnchor);
     UIDiagnostics[@"consoleOutputStructureCount"] = @(direct ? 1 : 0);
     if (direct) {
         UIDiagnostics[@"devToolsStructureMode"] = @"DIRECT_CONSOLE_STRUCTURE";
@@ -736,8 +854,10 @@ static NSString *BoundedConsoleText(AXUIElementRef element) {
     id text = CFBridgingRelease(value);
     return [text isKindOfClass:NSString.class] && [text length] <= 2048 ? text : nil;
 }
-static NSDictionary *ConsoleMetadata(AXUIElementRef output, AXUIElementRef prompt, NSString *marker) {
-    for (id entry in WalkExcluding(output, prompt)) {
+static NSDictionary *ConsoleMetadata(AXUIElementRef output, AXUIElementRef promptAnchor, NSString *marker) {
+    // Exclude the whole DOM prompt wrapper, including CodeMirror input and
+    // its sibling eager-preview; only actual output-region messages remain.
+    for (id entry in WalkExcluding(output, promptAnchor)) {
         AXUIElementRef element = (__bridge AXUIElementRef)entry;
         if (![AXString(element, kAXRoleAttribute, 80) isEqualToString:@"AXStaticText"]) continue;
         NSDictionary *value = ParseMetadata(BoundedConsoleText(element), marker);
@@ -750,29 +870,30 @@ static NSDictionary *ReadMetadata(AXUIElementRef appAX, AXUIElementRef window, N
     if (windows.count != 1 || !CFEqual((__bridge CFTypeRef)windows[0], window))
         Fail(@"UNIQUE_DEVTOOLS_WINDOW_CHANGED");
     UIDiagnostics[@"newDevToolsCandidateCount"] = @1; // Previously verified structural window, rechecked unique.
-    AXUIElementRef prompt = ConsolePrompt(window);
+    AXUIElementRef promptAnchor = NULL;
+    AXUIElementRef prompt = ConsolePrompt(window, &promptAnchor);
     if (!prompt) Fail(@"UNIQUE_DEVTOOLS_CONSOLE_PROMPT_NOT_OBSERVED");
     Report[@"consolePromptIdentified"] = @YES;
     AXUIElementRef output = OutputContainer(prompt, window);
     UIDiagnostics[@"consoleOutputStructureCount"] = @(output ? 1 : 0);
-    if (!output) { CFRelease(prompt); Fail(@"DEVTOOLS_CONSOLE_OUTPUT_STRUCTURE_NOT_OBSERVED"); }
+    if (!output) { CFRelease(prompt); CFRelease(promptAnchor); Fail(@"DEVTOOLS_CONSOLE_OUTPUT_STRUCTURE_NOT_OBSERVED"); }
     Report[@"consoleOutputContainerIdentified"] = @YES;
     Report[@"devToolsOpened"] = @YES; // Structural evidence, never a title-only claim.
     @try {
         Focus(appAX, window, prompt);
         InputPrompt = prompt;
         Text(Expression(marker));
-        if (ConsoleMetadata(output, prompt, marker)) Fail(@"PRE_SUBMISSION_MARKER_ALREADY_PRESENT");
+        if (ConsoleMetadata(output, promptAnchor, marker)) Fail(@"PRE_SUBMISSION_MARKER_ALREADY_PRESENT");
         Focus(appAX, window, prompt); Key(36, 0); // Return, without clipboard use.
         double end = MIN(Deadline, Now() + 10);
         while (Now() < end) {
             Liveness();
-            NSDictionary *metadata = ConsoleMetadata(output, prompt, marker);
+            NSDictionary *metadata = ConsoleMetadata(output, promptAnchor, marker);
             if (metadata) return metadata;
             Pause(0.2);
         }
         return nil;
-    } @finally { InputPrompt = NULL; CFRelease(prompt); CFRelease(output); }
+    } @finally { InputPrompt = NULL; CFRelease(prompt); CFRelease(promptAnchor); CFRelease(output); }
 }
 static BOOL Cleanup(void) {
     if (!RootPID) return !LaunchRequested; // An unfinished request is not verified cleanup.
@@ -872,11 +993,17 @@ static int ConsolePolicyFixtures(void) {
     NSSet *companions = [NSSet setWithArray:@[@"Elements", @"Sources"]];
     if (MainConsoleGroup(1, companions) && !MainConsoleGroup(0, companions) && !MainConsoleGroup(2, companions) &&
         !MainConsoleGroup(1, [NSSet setWithObject:@"Elements"]) && !MainConsoleGroup(1, [NSSet setWithObject:@"Network"])) checks++;
+    if (ConsolePromptDOMIdentifier(@"console-prompt", @"unrelated-native-id")) checks++;
+    if (!ConsolePromptDOMIdentifier(nil, @"console-prompt") && !ConsolePromptDOMIdentifier(@"console-messages", @"console-prompt")) checks++;
+    if (ConsoleInputRole(@"AXTextArea") && ConsoleInputRole(@"AXTextField") && !ConsoleInputRole(@"AXStaticText") && !ConsoleInputRole(@"AXGroup")) checks++;
+    if (PromptCandidatePolicy(1, 1, 1, YES, YES) && !PromptCandidatePolicy(0, 1, 1, YES, YES) && !PromptCandidatePolicy(2, 1, 1, YES, YES)) checks++;
+    if (!PromptCandidatePolicy(1, 0, 0, YES, YES) && !PromptCandidatePolicy(1, 2, 1, YES, YES) && !PromptCandidatePolicy(1, 1, 0, YES, YES)) checks++;
+    if (!PromptCandidatePolicy(1, 1, 1, NO, YES) && !PromptCandidatePolicy(1, 1, 1, YES, NO)) checks++;
     NSDictionary *value = @{@"schema": @"hongai.console-policy-fixtures.v1", @"source": @"SYNTHETIC_FIXED_FIXTURE",
-        @"checks": @(checks), @"status": checks == 12 ? @"PASS" : @"FAIL", @"realConsoleOpened": @NO};
+        @"checks": @(checks), @"status": checks == 18 ? @"PASS" : @"FAIL", @"realConsoleOpened": @NO};
     NSData *output = [NSJSONSerialization dataWithJSONObject:value options:0 error:NULL];
     if (output) fwrite(output.bytes, 1, output.length, stdout);
-    fputc('\n', stdout); return checks == 12 ? 0 : 2;
+    fputc('\n', stdout); return checks == 18 ? 0 : 2;
 }
 int main(int argc, const char *argv[]) {
     @autoreleasepool {

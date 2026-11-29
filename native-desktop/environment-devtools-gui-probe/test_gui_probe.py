@@ -43,6 +43,10 @@ class GuiProbeFixtures(unittest.TestCase):
                                      "devToolsStructureVerified": True, "devToolsStructureMode": "DIRECT_CONSOLE_STRUCTURE",
                                      "consolePromptCount": 1, "consoleOutputStructureCount": 1,
                                      "consoleOutputIdentifierSource": "AX_DOM_IDENTIFIER",
+                                     "consolePromptAnchorSource": "AX_DOM_IDENTIFIER", "consolePromptDOMAnchorCount": 1,
+                                     "consolePromptInputRoleCount": 1, "consolePromptEnabledInputCount": 1,
+                                     "consolePromptDOMScopeComplete": True, "consolePromptAncestryVerified": True,
+                                     "consolePromptSelectionStatus": "FOCUSABLE_INPUT_CANDIDATE",
                                      "manualAccessibilitySettableStatus": "OBSERVED", "manualAccessibilitySettable": True,
                                      "manualAccessibilityOriginalReadStatus": "OBSERVED", "manualAccessibilityOriginalValue": "FALSE",
                                      "manualAccessibilityEnableRequested": True, "manualAccessibilityEnableStatus": "OBSERVED",
@@ -302,9 +306,9 @@ class GuiProbeFixtures(unittest.TestCase):
         self.error("NATIVE_GUI_EXTRACTION_SCOPE_INVALID", lambda: self.parse({**self.record(), "pageBodyOrNetworkReadScope": "NO_VISUAL_PAGE_TEXT_EVER"}))
 
     def test_native_console_policy_fixtures_remain_synthetic_not_actual_console_proof(self):
-        value = {"schema": "hongai.console-policy-fixtures.v1", "source": "SYNTHETIC_FIXED_FIXTURE", "status": "PASS", "checks": 12, "realConsoleOpened": False}
+        value = {"schema": "hongai.console-policy-fixtures.v1", "source": "SYNTHETIC_FIXED_FIXTURE", "status": "PASS", "checks": 18, "realConsoleOpened": False}
         self.assertEqual(subject.parse_console_policy_fixtures(json.dumps(value).encode()), value)
-        for key, item in (("checks", 11), ("realConsoleOpened", True), ("source", "REAL_CONSOLE")):
+        for key, item in (("checks", 17), ("realConsoleOpened", True), ("source", "REAL_CONSOLE")):
             self.error("NATIVE_CONSOLE_POLICY_FIXTURE_RECEIPT_INVALID",
                        lambda key=key, item=item: subject.parse_console_policy_fixtures(json.dumps({**value, key: item}).encode()))
         self.error("NATIVE_CONSOLE_POLICY_FIXTURE_RECEIPT_INVALID", lambda: subject.parse_console_policy_fixtures(b'{"checks":6,"checks":6}'))
@@ -320,6 +324,27 @@ class GuiProbeFixtures(unittest.TestCase):
                            ("publicConsoleSelectionStatus", "AX_PRESS_FAILED")):
             changed = {**report, "uiDiagnostics": {**report["uiDiagnostics"], key: value}}
             self.error("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE", lambda changed=changed: self.parse(changed))
+
+    def test_prompt_dom_anchor_and_editor_scope_must_both_be_unique_complete_and_owned(self):
+        report = self.record()
+        for key, value in (("consolePromptDOMAnchorCount", 0), ("consolePromptDOMAnchorCount", 2),
+                           ("consolePromptInputRoleCount", 2), ("consolePromptEnabledInputCount", 0),
+                           ("consolePromptDOMScopeComplete", False), ("consolePromptAncestryVerified", False),
+                           ("consolePromptSelectionStatus", "EDITOR_NOT_UNIQUE")):
+            changed = {**report, "uiDiagnostics": {**report["uiDiagnostics"], key: value}}
+            self.error("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE", lambda changed=changed: self.parse(changed))
+        self.error("NATIVE_GUI_UI_DIAGNOSTIC_ENUM_INVALID", lambda: subject.validate_ui_diagnostics({"consolePromptAnchorSource": "ENGLISH_LABEL_ONLY"}))
+
+    def test_ax_value_settable_is_diagnostic_not_a_keyboard_execution_equivalence(self):
+        report = self.record()
+        report["uiDiagnostics"].update(consolePromptValueSettable=False, consolePromptValueSettableStatus="UNSUPPORTED")
+        self.assertEqual(self.parse(report)["status"], "READ_ONLY_RENDERER_METADATA_OBSERVED")
+        report["freshMarkersVerified"] = False
+        self.error("NATIVE_GUI_READBACK_EVIDENCE_INCOMPLETE", lambda: self.parse(report))
+
+    def test_prompt_scope_diagnostics_cannot_export_editor_content_or_foreign_labels(self):
+        for key in ("editorValue", "promptText", "anchorHTML", "allEditableLabels"):
+            self.error("NATIVE_GUI_UI_DIAGNOSTIC_FIELD_NOT_ALLOWED", lambda key=key: subject.validate_ui_diagnostics({key: "SYNTHETIC_PRIVATE"}))
 
 
 if __name__ == "__main__":
