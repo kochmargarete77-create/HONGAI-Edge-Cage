@@ -47,6 +47,7 @@ UI_BOOLEAN_KEYS = {
     "manualAccessibilitySettable", "manualAccessibilityEnableRequested", "manualAccessibilityRestoreRequested",
     "manualAccessibilityRestoreReadbackMatches",
     "publicDevToolsTitleCandidate", "publicConsoleSelectionRequested", "axTraversalDepthBoundObserved",
+    "publicConsoleSelectionSelected",
 }
 UI_COUNT_KEYS = {
     "axWindowCount", "ownedWindowServerCount", "ownedOnscreenNormalWindowCount", "ownedAXWindowCount",
@@ -58,6 +59,7 @@ UI_COUNT_KEYS = {
     "consoleOutputDOMIdentifierReadableCount", "consoleOutputNativeIdentifierReadableCount", "knownAXNodeCount",
     "knownAXWebAreaCount", "knownAXTabGroupCount", "knownAXTabCount", "knownAXTextEntryCount", "knownConsoleLabelCount",
     "knownDOMIdentifierReadableCount", "knownNativeIdentifierReadableCount", "knownConsoleMessagesDOMCount", "knownConsolePromptDOMCount",
+    "publicConsoleMatchingGroupCount", "publicConsoleMatchingTabCount", "axTraversalMaximumDepth", "axTraversalMaximumNodes",
 }
 UI_AX_STATUSES = {"OBSERVED", "NO_VALUE", "UNSUPPORTED", "API_DISABLED", "CANNOT_COMPLETE", "OTHER_AX_ERROR", "EMPTY", "LIMIT"}
 UI_ENUMS = {
@@ -68,7 +70,8 @@ UI_ENUMS = {
     "consoleTabActionStatus": UI_AX_STATUSES,
     "devToolsStructureMode": {"NOT_IDENTIFIED", "DIRECT_CONSOLE_STRUCTURE", "PANELS_CONTROLS_STRUCTURE"},
     "processSnapshotMode": {"FULL_BUNDLE_PREFILTER", "OWNED_SUBTREE"},
-    "publicConsoleSelectionAction": {"NOT_REQUESTED", "CHROME_CMD_OPTION_J"},
+    "publicConsoleSelectionAction": {"NOT_REQUESTED", "CHROME_CMD_OPTION_J", "AX_PRESS_MAIN_CONSOLE_TAB"},
+    "publicConsoleSelectionStatus": {"NOT_STARTED", "NO_UNIQUE_MAIN_CONSOLE_TAB", "CONSOLE_TAB_DISABLED_OR_UNKNOWN", "AX_PRESS_ACCEPTED", "AX_PRESS_FAILED"},
     "consoleOutputIdentifierSource": {"NOT_OBSERVED", "AX_DOM_IDENTIFIER"},
     "manualAccessibilitySettableStatus": UI_AX_STATUSES,
     "manualAccessibilityOriginalReadStatus": UI_AX_STATUSES | {"TYPE_NOT_BOOLEAN"},
@@ -303,9 +306,16 @@ def validate_structure_evidence(value):
             value.get("devToolsStructureVerified") is not True or value.get("consolePromptCount") != 1 or
             value.get("consoleOutputStructureCount") != 1 or value.get("consoleOutputIdentifierSource") != "AX_DOM_IDENTIFIER"):
         fail("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE")
-    if value.get("publicConsoleSelectionRequested") is True and (value.get("publicDevToolsTitleCandidate") is not True or
-            value.get("publicConsoleSelectionAction") != "CHROME_CMD_OPTION_J"):
-        fail("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE")
+    if value.get("publicConsoleSelectionRequested") is True:
+        if value.get("publicDevToolsTitleCandidate") is not True:
+            fail("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE")
+        action = value.get("publicConsoleSelectionAction")
+        if action == "AX_PRESS_MAIN_CONSOLE_TAB":
+            if (value.get("publicConsoleMatchingGroupCount") != 1 or value.get("publicConsoleMatchingTabCount") != 1 or
+                    value.get("publicConsoleSelectionStatus") != "AX_PRESS_ACCEPTED"):
+                fail("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE")
+        elif action != "CHROME_CMD_OPTION_J":
+            fail("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE")
     mode = value.get("devToolsStructureMode")
     if mode == "DIRECT_CONSOLE_STRUCTURE":
         return
@@ -412,7 +422,7 @@ def parse_console_policy_fixtures(data):
     except Exception:
         fail("NATIVE_CONSOLE_POLICY_FIXTURE_RECEIPT_INVALID")
     expected = {"schema": "hongai.console-policy-fixtures.v1", "source": "SYNTHETIC_FIXED_FIXTURE",
-                "status": "PASS", "checks": 6, "realConsoleOpened": False}
+                "status": "PASS", "checks": 12, "realConsoleOpened": False}
     if type(value) is not dict or value != expected or type(value.get("checks")) is not int or value.get("realConsoleOpened") is not False:
         fail("NATIVE_CONSOLE_POLICY_FIXTURE_RECEIPT_INVALID")
     return value

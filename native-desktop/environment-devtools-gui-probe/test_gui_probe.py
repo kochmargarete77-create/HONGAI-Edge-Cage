@@ -302,12 +302,24 @@ class GuiProbeFixtures(unittest.TestCase):
         self.error("NATIVE_GUI_EXTRACTION_SCOPE_INVALID", lambda: self.parse({**self.record(), "pageBodyOrNetworkReadScope": "NO_VISUAL_PAGE_TEXT_EVER"}))
 
     def test_native_console_policy_fixtures_remain_synthetic_not_actual_console_proof(self):
-        value = {"schema": "hongai.console-policy-fixtures.v1", "source": "SYNTHETIC_FIXED_FIXTURE", "status": "PASS", "checks": 6, "realConsoleOpened": False}
+        value = {"schema": "hongai.console-policy-fixtures.v1", "source": "SYNTHETIC_FIXED_FIXTURE", "status": "PASS", "checks": 12, "realConsoleOpened": False}
         self.assertEqual(subject.parse_console_policy_fixtures(json.dumps(value).encode()), value)
-        for key, item in (("checks", 5), ("realConsoleOpened", True), ("source", "REAL_CONSOLE")):
+        for key, item in (("checks", 11), ("realConsoleOpened", True), ("source", "REAL_CONSOLE")):
             self.error("NATIVE_CONSOLE_POLICY_FIXTURE_RECEIPT_INVALID",
                        lambda key=key, item=item: subject.parse_console_policy_fixtures(json.dumps({**value, key: item}).encode()))
         self.error("NATIVE_CONSOLE_POLICY_FIXTURE_RECEIPT_INVALID", lambda: subject.parse_console_policy_fixtures(b'{"checks":6,"checks":6}'))
+
+    def test_console_press_requires_real_unique_main_tab_structure_and_action_acceptance(self):
+        report = self.record()
+        report["uiDiagnostics"].update(publicDevToolsTitleCandidate=True, publicConsoleSelectionRequested=True,
+            publicConsoleSelectionAction="AX_PRESS_MAIN_CONSOLE_TAB", publicConsoleMatchingGroupCount=1,
+            publicConsoleMatchingTabCount=1, publicConsoleSelectionStatus="AX_PRESS_ACCEPTED",
+            axTraversalMaximumDepth=32, axTraversalMaximumNodes=512)
+        self.assertEqual(self.parse(report)["status"], "READ_ONLY_RENDERER_METADATA_OBSERVED")
+        for key, value in (("publicConsoleMatchingGroupCount", 2), ("publicConsoleMatchingTabCount", 0),
+                           ("publicConsoleSelectionStatus", "AX_PRESS_FAILED")):
+            changed = {**report, "uiDiagnostics": {**report["uiDiagnostics"], key: value}}
+            self.error("NATIVE_GUI_DEVTOOLS_STRUCTURE_EVIDENCE_INCOMPLETE", lambda changed=changed: self.parse(changed))
 
 
 if __name__ == "__main__":
