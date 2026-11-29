@@ -1,0 +1,92 @@
+name: Official signed Windows Desktop UIA structure diagnostic
+on:
+  push:
+    branches: [native-desktop-development]
+    paths:
+      - 'native-desktop/environment-devtools-windows-probe/**'
+      - 'native-desktop/environment-renderer-attachment/windows_ci_probe.ps1'
+      - '.github/workflows/environment-devtools-windows.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  official-windows-uia:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: native-desktop/environment-devtools-windows-probe
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Prepare bounded disposable CI storage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows'){throw 'FRESH_HOSTED_WINDOWS_REQUIRED'}
+          $temporary=Join-Path $env:RUNNER_TEMP 'hongai-windows-uia-tools'
+          New-Item -ItemType Directory -Path $temporary -ErrorAction Stop | Out-Null
+          "TEMP=$temporary" | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TMP=$temporary" | Out-File -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Pure protocol, structure and exclusive writer fixtures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          python -B -m unittest discover -s . -p test_probe.py -v
+          if($LASTEXITCODE){throw 'WINDOWS_UIA_PURE_PROTOCOL_FIXTURES_FAILED'}
+          $launcher=(Resolve-Path -LiteralPath '../environment-renderer-attachment/windows_ci_probe.ps1').Path
+          $nativePS=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          & $nativePS -NoLogo -NoProfile -NonInteractive -File ./compile_fixture.ps1 -LauncherSource $launcher
+          if($LASTEXITCODE){throw 'WINDOWS_UIA_SOURCE_AND_OWN_FIXTURES_FAILED'}
+      - name: Download, independently verify and register pinned official MSIX
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $official=Join-Path $env:TEMP 'official-Claude-6.28899.6.msix'
+          $source='https://downloads.claude.ai/releases/win32/x64/6.28899.6/Claude-2f5fc59b2d1c672dd9dced86720c50f48cca0cf9.msix'
+          if(Test-Path -LiteralPath $official){throw 'OFFICIAL_DOWNLOAD_MUST_BE_NEW'}
+          Invoke-WebRequest -Uri $source -OutFile $official -MaximumRedirection 0 -TimeoutSec 150
+          if((Get-Item -LiteralPath $official).Length -ne 312231751){throw 'PINNED_OFFICIAL_MSIX_SIZE_MISMATCH'}
+          if((Get-FileHash -LiteralPath $official -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'd95045a5354f2058fc380b5f1400ad3b66c841692644cb4c0c70ca3d4b6ccd5a'){throw 'PINNED_OFFICIAL_MSIX_SHA256_MISMATCH'}
+          $env:HONGAI_UIA_OFFICIAL_MSIX=$official
+          $nativePS=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $verification=@'
+          $ErrorActionPreference='Stop'
+          $env:PSModulePath=(Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\Modules')+';'+(Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules')
+          Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -Force -ErrorAction Stop | Out-Null
+          $expected='d95045a5354f2058fc380b5f1400ad3b66c841692644cb4c0c70ca3d4b6ccd5a'
+          if((Get-FileHash -LiteralPath $env:HONGAI_UIA_OFFICIAL_MSIX -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected){throw 'OFFICIAL_MSIX_CHANGED_BEFORE_SIGNATURE'}
+          $command=Get-Command 'Microsoft.PowerShell.Security\Get-AuthenticodeSignature' -ErrorAction Stop
+          if($command.ModuleName -cne 'Microsoft.PowerShell.Security' -or $command.CommandType -ne 'Cmdlet'){throw 'FIXED_SIGNATURE_PROVIDER_REQUIRED'}
+          $signature=Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $env:HONGAI_UIA_OFFICIAL_MSIX -ErrorAction Stop
+          if($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate){throw 'OFFICIAL_MSIX_SIGNATURE_NOT_VALID'}
+          $publisher=$signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false)
+          if($publisher -cnotin @('Anthropic, PBC','Anthropic PBC')){throw 'OFFICIAL_MSIX_PUBLISHER_NOT_ACCEPTED'}
+          if((Get-FileHash -LiteralPath $env:HONGAI_UIA_OFFICIAL_MSIX -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected){throw 'OFFICIAL_MSIX_CHANGED_DURING_SIGNATURE'}
+          [Console]::Out.WriteLine('{"schema":"hongai.windows-uia-pinned-package-verification.v1","sha256":"d95045a5354f2058fc380b5f1400ad3b66c841692644cb4c0c70ca3d4b6ccd5a","signatureVerified":true,"publisherVerified":true,"officialPackageModified":false}')
+          '@
+          $verifyFile=Join-Path $env:TEMP 'verify-official-signature.ps1'
+          [IO.File]::WriteAllText($verifyFile,$verification,[Text.UTF8Encoding]::new($false))
+          & $nativePS -NoLogo -NoProfile -NonInteractive -File $verifyFile
+          if($LASTEXITCODE){throw 'OFFICIAL_MSIX_SIGNATURE_REJECTED_BEFORE_REGISTRATION'}
+          & $nativePS -NoLogo -NoProfile -NonInteractive -Command '$ErrorActionPreference="Stop";$env:PSModulePath=(Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\Modules")+";"+(Join-Path $env:ProgramFiles "WindowsPowerShell\Modules");if((Get-FileHash -LiteralPath $env:HONGAI_UIA_OFFICIAL_MSIX -Algorithm SHA256).Hash.ToLowerInvariant() -cne "d95045a5354f2058fc380b5f1400ad3b66c841692644cb4c0c70ca3d4b6ccd5a"){throw "OFFICIAL_MSIX_CHANGED_BEFORE_REGISTRATION"};Add-AppxPackage -Path $env:HONGAI_UIA_OFFICIAL_MSIX -ErrorAction Stop'
+          if($LASTEXITCODE){throw 'OFFICIAL_MSIX_REGISTRATION_FAILED'}
+      - name: Observe actual normal-startup official owned UIA structure
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $launcher=(Resolve-Path -LiteralPath '../environment-renderer-attachment/windows_ci_probe.ps1').Path
+          $session=Join-Path $env:RUNNER_TEMP 'official-windows-uia-session'
+          python -B run_probe.py --session-directory $session --launcher $launcher
+          if($LASTEXITCODE){throw 'OFFICIAL_WINDOWS_UIA_STRUCTURE_NOT_OBSERVED'}
+      - name: Upload only bounded outcome and launcher metadata
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: official-windows-uia-structure-windows-2025
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/official-windows-uia-session/windows-uia-outcome.json
+            ${{ runner.temp }}/official-windows-uia-session/launcher/*.json

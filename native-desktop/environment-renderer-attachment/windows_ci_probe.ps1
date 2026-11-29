@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$SessionDirectory,
     [ValidateRange(10, 180)][int]$TimeoutSeconds = 120,
-    [switch]$StartupBaseline
+    [switch]$StartupBaseline,
+    [switch]$FreshCiDevToolsSetting
 )
 
 # Disposable GitHub-hosted CI only. Do not run this against a customer machine.
@@ -25,6 +26,7 @@ $rootPid = [uint32]0
 $controlStarted = $false
 $ready = $false
 $startupObservedSeconds = 0
+$freshDevToolsSettingWritten = $false
 $failureCode = $null
 $existingProcessSummary = $null
 $startupExperiment = $null
@@ -68,7 +70,8 @@ $knownFailureCodes = @(
     'OFFICIAL_DEBUG_FLAGS_OR_PROFILE_NOT_AVAILABLE','APPMODEL_COM_INITIALIZATION_FAILED','APPMODEL_MANAGER_UNAVAILABLE','APPMODEL_ACTIVATION_FAILED',
     'PROCESS_NOT_RUNNING','PROCESS_IMAGE_UNAVAILABLE','PROCESS_PACKAGE_UNAVAILABLE','PROCESS_TIME_UNAVAILABLE','PROCESS_HANDLE_UNAVAILABLE','COMMAND_LINE_UNAVAILABLE',
     'LIFETIME_HANDLE_IDENTITY_MISMATCH','OFFICIAL_BASELINE_TIMEOUT_BUDGET_INSUFFICIENT','OFFICIAL_BASELINE_PROCESS_HANDLE_REQUIRED',
-    'OFFICIAL_BASELINE_PROCESS_IDENTITY_MISMATCH','OFFICIAL_BASELINE_PROCESS_LIVENESS_UNKNOWN','OFFICIAL_BASELINE_PROCESS_EXITED'
+    'OFFICIAL_BASELINE_PROCESS_IDENTITY_MISMATCH','OFFICIAL_BASELINE_PROCESS_LIVENESS_UNKNOWN','OFFICIAL_BASELINE_PROCESS_EXITED',
+    'FRESH_DEVTOOLS_SETTING_REQUIRES_NORMAL_STARTUP','FRESH_DEVTOOLS_SETTINGS_PARENT_INVALID','FRESH_DEVTOOLS_SETTINGS_DIRECTORY_EXISTS','FRESH_DEVTOOLS_SETTINGS_CREATE_FAILED'
 )
 
 function Set-ProbeStage([string]$Value) {
@@ -111,6 +114,31 @@ function Assert-NotStopped {
 function Assert-PlainDirectory([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force
     if (-not $item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { Reject 'SESSION_DIRECTORY_NOT_PLAIN' }
+}
+
+function Write-FreshCiDevToolsSetting {
+    # Only the documented new settings file is created. A partial failure is
+    # preserved on the disposable runner; never delete or take over a profile.
+    if (-not $FreshCiDevToolsSetting -or -not $StartupBaseline) { Reject 'FRESH_DEVTOOLS_SETTING_REQUIRES_NORMAL_STARTUP' }
+    if (-not [IO.Path]::IsPathRooted($env:APPDATA)) { Reject 'FRESH_DEVTOOLS_SETTINGS_PARENT_INVALID' }
+    $parent=[IO.Path]::GetFullPath($env:APPDATA).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    $walk=$parent
+    while (-not [string]::IsNullOrEmpty($walk)) {
+        Assert-PlainDirectory $walk
+        $next=[IO.Path]::GetDirectoryName($walk)
+        if ($next -eq $walk) { Reject 'FRESH_DEVTOOLS_SETTINGS_PARENT_INVALID' }
+        $walk=$next
+    }
+    $settingsRoot=Join-Path $parent 'Claude'
+    [HongaiRendererCi.Native]::CreateFreshSettingsDirectory($settingsRoot)
+    Assert-PlainDirectory $settingsRoot
+    $settings=Join-Path $settingsRoot 'developer_settings.json'
+    $bytes=[Text.Encoding]::UTF8.GetBytes('{"allowDevTools":true}' + "`n")
+    $stream=[IO.FileStream]::new($settings,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try { $stream.Write($bytes,0,$bytes.Length);$stream.Flush($true) } finally { $stream.Dispose() }
+    Assert-PlainDirectory $settingsRoot
+    $script:freshDevToolsSettingWritten=$true
+    Write-Probe @{type='fresh_devtools_setting';createdNew=$true;setting='allowDevTools';settingPathMode='DOCUMENTED_APPDATA_CLAUDE';beforeProfilesAbsentVerified=$true;officialCodeModified=$false;debugArgumentsRequested=$false}
 }
 
 function Get-OfficialSignature([string]$SelectedImage) {
@@ -245,6 +273,7 @@ function Save-OfficialProcessLifetime([hashtable]$BeforeCleanup,[hashtable]$Afte
         $argvScope='ROOT_COMMAND_LINE_ONLY_NOT_ACTIVATION_CALLBACK'
         if ($StartupBaseline) { $argvScope='NOT_REQUESTED_NORMAL_STARTUP_BASELINE' }
         $report=@{schema='hongai.windows-official-process-lifetime.v1';scope='ACTIVATION_RETURNED_PID_ONLY';activationReturnedPid=($rootPid -ne 0);handleAttempted=$rootLifetimeHandleAttempted;handleHeld=($null -ne $rootLifetimeWatch);identityVerified=$rootLifetimeIdentityVerified;startupBaselineOnly=[bool]$StartupBaseline;startupObservedSeconds=$startupObservedSeconds;samples=$lifetimeSamples;finalBeforeCleanup=$BeforeCleanup;afterOwnedCleanup=$AfterCleanup;probeTerminatedOwnedCount=$Terminated;failureCode=$failureCode;argvScope=$argvScope;descendantScope='OBSERVED_VERIFIED_DESCENDANTS_NOT_EXHAUSTIVE';rawCommandLineSaved=$false;existingServicesTouched=$false}
+        if ($FreshCiDevToolsSetting) { $report.startupBaselineOnly=$false;$report.normalStartupWithFreshDevToolsSetting=$true;$report.freshDevToolsSettingWritten=$freshDevToolsSettingWritten }
         $bytes=(New-Object Text.UTF8Encoding($false)).GetBytes(($report|ConvertTo-Json -Depth 8)+[Environment]::NewLine)
         $stream=[IO.File]::Open((Join-Path $evidenceRoot 'windows-official-process-lifetime.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
         try { $stream.Write($bytes,0,$bytes.Length);$stream.Flush() } finally { $stream.Dispose() }
@@ -395,6 +424,7 @@ function Save-StartupExperiment([hashtable]$Report) {
 try {
     # A customer must never reach Add-Type/activation by invoking this helper.
     if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or [string]::IsNullOrEmpty($env:RUNNER_TEMP)) { Reject 'CI_ONLY_GITHUB_HOSTED_WINDOWS_REQUIRED' }
+    if ($FreshCiDevToolsSetting -and -not $StartupBaseline) { Reject 'FRESH_DEVTOOLS_SETTING_REQUIRES_NORMAL_STARTUP' }
     if ($StartupBaseline -and $TimeoutSeconds -lt 35) { Reject 'OFFICIAL_BASELINE_TIMEOUT_BUDGET_INSUFFICIENT' }
     Set-ProbeStage 'POWERSHELL_MODULE_COMPATIBILITY'
     $env:PSModulePath = (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\Modules') + ';' + (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules')
@@ -459,6 +489,14 @@ namespace HongaiRendererCi {
     [PreserveSig] int ActivateForProtocol(IntPtr id, IntPtr items, out uint pid);
   }
   public static class Native {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true, EntryPoint="CreateDirectoryW")]
+    static extern bool CreateDirectory(string path, IntPtr security);
+    public static void CreateFreshSettingsDirectory(string path) {
+      if (!CreateDirectory(path, IntPtr.Zero)) {
+        int error=Marshal.GetLastWin32Error();
+        throw new InvalidOperationException(error==183?"FRESH_DEVTOOLS_SETTINGS_DIRECTORY_EXISTS":"FRESH_DEVTOOLS_SETTINGS_CREATE_FAILED");
+      }
+    }
     public sealed class LifetimeState { public bool AliveKnown; public bool Alive; public bool ExitCodeKnown; public uint ExitCode; }
     public sealed class LifetimeWatch : IDisposable {
       IntPtr handle; public readonly uint Pid; public readonly long Created;
@@ -584,6 +622,14 @@ namespace HongaiRendererCi {
         $arguments = '--remote-debugging-port=' + $port
     }
     foreach ($candidate in $defaults) { if (Test-Path -LiteralPath $candidate) { Reject 'DEFAULT_PROFILE_PRESENT_NO_PROBE' } }
+    if ($FreshCiDevToolsSetting) {
+        Set-ProbeStage 'PROFILE_CREATE'
+        Write-FreshCiDevToolsSetting
+        $startupExperiment.startupBaselineOnly=$false
+        $startupExperiment.normalStartupWithFreshDevToolsSetting=$true
+        $startupExperiment.freshDevToolsSettingWritten=$freshDevToolsSettingWritten
+        $startupExperiment.settingPathMode='DOCUMENTED_APPDATA_CLAUDE'
+    }
     Save-StartupExperiment $startupExperiment
     Set-ProbeStage 'APPMODEL_ACTIVATION'
     $rootPid = [HongaiRendererCi.Native]::Activate(($family + '!' + [string]$app.Id), $arguments)
@@ -620,7 +666,15 @@ namespace HongaiRendererCi {
         $startupObservedSeconds=30
         $ready=$true
         Set-ProbeStage 'READY'
-        Write-Probe @{type='ready';startupBaselineOnly=$true;signatureVerified=$true;pid=$rootPid;startupObservedSeconds=30;stableOfficialProcessObserved=$true;loopbackListenerVerified=$false;allowedExistingServicesCount=$allowedExistingServicesCount}
+        $baselineReady=@{type='ready';startupBaselineOnly=$true;signatureVerified=$true;pid=$rootPid;startupObservedSeconds=30;stableOfficialProcessObserved=$true;loopbackListenerVerified=$false;allowedExistingServicesCount=$allowedExistingServicesCount}
+        if ($FreshCiDevToolsSetting) {
+            $baselineReady.startupBaselineOnly=$false
+            $baselineReady.normalStartupWithFreshDevToolsSetting=$true
+            $baselineReady.freshDevToolsSettingWritten=$freshDevToolsSettingWritten
+            $baselineReady.settingPathMode='DOCUMENTED_APPDATA_CLAUDE'
+            $baselineReady.processCreatedFileTime=$rootFact.Created
+        }
+        Write-Probe $baselineReady
     } else {
       $startupDeadline = [Math]::Min(45, $TimeoutSeconds - 2)
       while ($clock.Elapsed.TotalSeconds -lt $startupDeadline) {
@@ -654,6 +708,7 @@ namespace HongaiRendererCi {
     $errorEvent=@{type='error';stage=$probeStage;code=$failureCode}
     if ($StartupBaseline) {
         $errorEvent.startupBaselineOnly=$true
+        if ($FreshCiDevToolsSetting) { $errorEvent.startupBaselineOnly=$false;$errorEvent.normalStartupWithFreshDevToolsSetting=$true;$errorEvent.freshDevToolsSettingWritten=$freshDevToolsSettingWritten }
         $errorEvent.startupMethod='PUBLIC_WINDOWS_APPMODEL'
         if ($null -ne $rootLifetimeWatch) {
             $state=$rootLifetimeWatch.Sample()
@@ -697,6 +752,7 @@ namespace HongaiRendererCi {
     if ($null -ne $rootLifetimeWatch) { $rootLifetimeWatch.Dispose() }
     $finishedEvent=@{type='finished';terminated=$terminated;cleanupVerified=$cleanupVerified;allowedExistingServicesCount=$allowedExistingServicesCount}
     if ($StartupBaseline) { $finishedEvent.startupBaselineOnly=$true;$finishedEvent.startupObservedSeconds=$startupObservedSeconds }
+    if ($FreshCiDevToolsSetting) { $finishedEvent.startupBaselineOnly=$false;$finishedEvent.normalStartupWithFreshDevToolsSetting=$true;$finishedEvent.freshDevToolsSettingWritten=$freshDevToolsSettingWritten }
     Write-Probe $finishedEvent
 }
 if ($null -ne $failureCode) { exit 3 }
