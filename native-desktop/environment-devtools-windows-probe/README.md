@@ -66,6 +66,25 @@ signature. It requires the same nonzero active-console session and accessible
 Default input/thread desktop. An unavailable desktop yields
 `INTERACTIVE_DEFAULT_DESKTOP_UNAVAILABLE`; it does not repair the host.
 
+The top-level HWND and root UIA element still require that exact main PID.
+Chromium may expose descendant UIA controls from a separate renderer PID.
+Those controls are admitted only if a held live process handle proves the exact
+same package full name and exact same signed main executable path, and a bounded
+Toolhelp parent chain reaches the held root. Every chain member must satisfy the
+same identity checks and parent creation time must not follow child creation
+time. Maximum depth is eight, with at most 16 held descendant processes.
+Identities and liveness are rechecked through the held handles on every use;
+zero/unknown PID, a different package/image, an unrelated same-package service,
+missing parent, reused identity, or exited process remains a fixed missing
+observation. Top-level HWND/root UIA identity is also rechecked after the scan.
+
+On both success and failure, only bounded anonymous ownership counters and a
+fixed first-rejection classification are exported. Scan counts survive an
+exception. No child PID, executable path, process name, command line, or UI text
+is exported by these diagnostics. A verified descendant count records successful
+identity admission during this scan, not a claim that every process stays alive
+after the scan ends.
+
 Only a unique visible unowned top-level window belonging to that exact process
 can receive `Ctrl+Alt+I`, after foreground and UIA focus checks. A failed/partial
 `SendInput` call attempts modifier key-up cleanup and fails. The probe does not
@@ -105,10 +124,13 @@ python -B -m unittest discover -s native-devtools-windows-probe -p test_probe.py
 
 Redirect TEMP/TMP to the project drive before testing. The PowerShell fixture
 only parses/compiles our own helper C#, runs eight pure structure policy cases,
-and tests the actual exclusive settings writer in its own TEMP fixture. It never
-activates an app or inspects the real desktop/profile. Python tests cover fresh
+16 owner-policy cases, four real kernel parent/lifetime checks on its own
+short-lived PowerShell child, and tests the actual exclusive settings writer in
+its own TEMP fixture. It never activates Claude or inspects the real desktop/profile. Python tests cover fresh
 CI/session guards, symlink refusal, bounded result schemas, missing ownership
-gates, ambiguous observations, and attempts to falsely claim metadata adoption.
+gates, anonymous failure diagnostics, ambiguous observations, and attempts to
+falsely claim metadata adoption. These synthetic policy cases are never recorded
+as official-client observations.
 
 Public entry points:
 [Claude DevTools instructions](https://modelcontextprotocol.io/docs/tools/debugging),

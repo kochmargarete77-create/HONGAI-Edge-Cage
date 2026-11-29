@@ -21,7 +21,8 @@ def ready():
 def structure():
     value = dict(schema="hongai.windows-devtools-uia-structure.v1", source="OFFICIAL_OWNED_WINDOW_UIA",
                  status="OBSERVED", code="DEVTOOLS_STRUCTURE_ONLY_OBSERVED", newOwnedWindowCount=1,
-                 scannedControlCount=84)
+                 scannedControlCount=84, ownerDiagnostics=dict(rootNodeCount=84, verifiedDescendantNodeCount=0,
+                 rejectedNodeCount=0, zeroPidNodeCount=0, verifiedDescendantProcessCount=0, firstRejectedOwnerClass="NONE"))
     value.update({key: key not in probe.ALWAYS_FALSE for key in probe.STRUCTURE_BOOL})
     return value
 
@@ -87,6 +88,24 @@ class ProtocolTests(unittest.TestCase):
         altered["code"] = "user supplied path or exception"
         with self.assertRaises(probe.ProbeError):
             probe.validate_structure(altered)
+
+    def test_owner_rejection_retains_scan_but_never_metadata_success(self):
+        altered = structure()
+        altered.update(status="NOT_OBSERVED", code="UIA_DESCENDANT_OWNER_CHANGED",
+                       devToolsStructureVerified=False, consoleTabIdentified=False, scannedControlCount=7)
+        altered["ownerDiagnostics"].update(rootNodeCount=6, rejectedNodeCount=1, firstRejectedOwnerClass="OTHER_PACKAGE")
+        self.assertEqual(probe.validate_structure(altered)["scannedControlCount"], 7)
+        altered["ownerDiagnostics"]["rejectedNodeCount"] = 0
+        with self.assertRaises(probe.ProbeError):
+            probe.validate_structure(altered)
+
+    def test_owner_diagnostics_are_bounded_classifications_only(self):
+        for key, value in (("rawPid", 42), ("rootNodeCount", 1025), ("verifiedDescendantProcessCount", 17),
+                           ("firstRejectedOwnerClass", "caller supplied process path")):
+            altered = structure()
+            altered["ownerDiagnostics"][key] = value
+            with self.assertRaises(probe.ProbeError, msg=key):
+                probe.validate_structure(altered)
 
     def test_only_new_session_below_explicit_runner_temp(self):
         with tempfile.TemporaryDirectory(prefix="hongai-uia-") as raw:

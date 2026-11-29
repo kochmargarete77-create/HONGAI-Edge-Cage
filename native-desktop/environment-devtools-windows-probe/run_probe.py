@@ -22,6 +22,11 @@ ALWAYS_FALSE = {"metadataReadbackAccepted", "targetContextVerified", "rendererEv
 STRUCTURE_BOOL = {"signatureVerified", "processIdentityVerified", "interactiveDesktopVerified",
                   "initialWindowVerified", "keyboardEventsSent", "newOwnedWindowObserved",
                   "devToolsStructureVerified", "consoleTabIdentified"} | ALWAYS_FALSE
+OWNER_COUNTS = {"rootNodeCount", "verifiedDescendantNodeCount", "rejectedNodeCount", "zeroPidNodeCount",
+                "verifiedDescendantProcessCount"}
+OWNER_CLASSES = {"NONE", "ROOT_IDENTITY_UNKNOWN", "ZERO_PID", "PARENT_CHAIN_UNKNOWN", "IDENTITY_UNKNOWN",
+                 "UNRELATED_PARENT", "OTHER_PACKAGE", "OTHER_IMAGE", "PARENT_CREATED_AFTER_CHILD",
+                 "OWNER_PROCESS_LIMIT", "IDENTITY_CHANGED"}
 UI_CODES = {"NOT_STARTED", "FRESH_GITHUB_HOSTED_WINDOWS_REQUIRED", "OFFICIAL_REGISTERED_PACKAGE_REQUIRED",
             "OFFICIAL_PACKAGE_IDENTITY_MISMATCH", "OFFICIAL_SIGNATURE_REQUIRED", "OFFICIAL_PUBLISHER_REQUIRED",
             "OFFICIAL_PROCESS_NOT_RUNNING", "OFFICIAL_PROCESS_TIME_UNAVAILABLE", "OFFICIAL_PROCESS_IMAGE_UNAVAILABLE",
@@ -93,7 +98,7 @@ def validate_ready(event):
 
 
 def validate_structure(record):
-    required = {"schema", "source", "status", "code", "newOwnedWindowCount", "scannedControlCount"} | STRUCTURE_BOOL
+    required = {"schema", "source", "status", "code", "newOwnedWindowCount", "scannedControlCount", "ownerDiagnostics"} | STRUCTURE_BOOL
     if not isinstance(record, dict) or set(record) != required:
         fail("UIA_RECORD_FIELDS_INVALID")
     if (record["schema"] != "hongai.windows-devtools-uia-structure.v1" or
@@ -107,10 +112,22 @@ def validate_structure(record):
     if (type(record["newOwnedWindowCount"]) is not int or not 0 <= record["newOwnedWindowCount"] <= 2 or
             type(record["scannedControlCount"]) is not int or not 0 <= record["scannedControlCount"] <= 1024):
         fail("UIA_RECORD_COUNT_INVALID")
+    ownership = record["ownerDiagnostics"]
+    if (not isinstance(ownership, dict) or set(ownership) != OWNER_COUNTS | {"firstRejectedOwnerClass"} or
+            ownership["firstRejectedOwnerClass"] not in OWNER_CLASSES or
+            any(type(ownership[key]) is not int or not 0 <= ownership[key] <= 1024 for key in OWNER_COUNTS) or
+            ownership["verifiedDescendantProcessCount"] > 16 or ownership["zeroPidNodeCount"] > ownership["rejectedNodeCount"] or
+            sum(ownership[key] for key in ("rootNodeCount", "verifiedDescendantNodeCount", "rejectedNodeCount")) > record["scannedControlCount"] or
+            (ownership["rejectedNodeCount"] == 0) != (ownership["firstRejectedOwnerClass"] == "NONE")):
+        fail("UIA_OWNER_DIAGNOSTICS_INVALID")
+    if record["code"] == "UIA_DESCENDANT_OWNER_CHANGED" and ownership["rejectedNodeCount"] < 1:
+        fail("UIA_OWNER_REJECTION_EVIDENCE_MISSING")
     if record["status"] == "OBSERVED":
         if (record["code"] != "DEVTOOLS_STRUCTURE_ONLY_OBSERVED" or not all(record[key] for key in STRUCTURE_BOOL - ALWAYS_FALSE) or
                 record["newOwnedWindowCount"] < 1 or record["scannedControlCount"] < 1):
             fail("UIA_STRUCTURE_EVIDENCE_INCOMPLETE")
+        if ownership["rejectedNodeCount"] or ownership["rootNodeCount"] < 1:
+            fail("UIA_STRUCTURE_OWNER_EVIDENCE_INCOMPLETE")
     elif record["devToolsStructureVerified"] or record["consoleTabIdentified"] or record["code"] == "DEVTOOLS_STRUCTURE_ONLY_OBSERVED":
         fail("UIA_STRUCTURE_STATUS_CONTRADICTS_EVIDENCE")
     return record

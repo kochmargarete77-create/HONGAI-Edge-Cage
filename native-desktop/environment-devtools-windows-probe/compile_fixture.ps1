@@ -40,6 +40,59 @@ foreach($case in $cases){
  foreach($group in $case.groups){$groups.Add([string[]]$group)}
  if([HongaiWindowsUia.Probe]::PanelsMatch($groups.ToArray(),$case.customize) -ne $case.expected){throw 'PURE_UIA_STRUCTURE_POLICY_FIXTURE_FAILED'}
 }
+function New-OwnerFixture([uint32]$Id,[long]$Created,[string]$Package='SYNTHETIC_PACKAGE',[string]$Image='E:\SYNTHETIC\Claude.exe',[bool]$Running=$true){
+ $value=New-Object HongaiWindowsUia.Identity
+ $value.Pid=$Id;$value.Created=$Created;$value.Package=$Package;$value.Image=$Image;$value.Running=$Running
+ return $value
+}
+$root=New-OwnerFixture 100 100
+$direct=New-OwnerFixture 101 101
+$middle=New-OwnerFixture 102 102
+$ownerCases=@(
+ @{root=$root;reported=101;chain=(,$direct);parents=@(100);expected='VERIFIED_DESCENDANT'},
+ @{root=$root;reported=102;chain=@($middle,$direct);parents=@(101,100);expected='VERIFIED_DESCENDANT'},
+ @{root=(New-OwnerFixture 100 100 'SYNTHETIC_PACKAGE' 'E:\SYNTHETIC\Claude.exe' $false);reported=101;chain=(,$direct);parents=@(100);expected='ROOT_IDENTITY_UNKNOWN'},
+ @{root=$root;reported=0;chain=(,$direct);parents=@(100);expected='ZERO_PID'},
+ @{root=$root;reported=101;chain=(,(New-OwnerFixture 101 101 'OTHER_PACKAGE'));parents=@(100);expected='OTHER_PACKAGE'},
+ @{root=$root;reported=101;chain=(,(New-OwnerFixture 101 101 'SYNTHETIC_PACKAGE' 'E:\SYNTHETIC\other.exe'));parents=@(100);expected='OTHER_IMAGE'},
+ @{root=$root;reported=101;chain=(,$direct);parents=@(200);expected='UNRELATED_PARENT'},
+ @{root=$root;reported=101;chain=(,(New-OwnerFixture 101 99));parents=@(100);expected='PARENT_CREATED_AFTER_CHILD'},
+ @{root=$root;reported=101;chain=@($direct,$direct);parents=@(101,100);expected='UNRELATED_PARENT'},
+ @{root=$root;reported=101;chain=(,$null);parents=@(100);expected='IDENTITY_UNKNOWN'},
+ @{root=$root;reported=101;chain=(,(New-OwnerFixture 101 101 'SYNTHETIC_PACKAGE' 'E:\SYNTHETIC\Claude.exe' $false));parents=@(100);expected='IDENTITY_UNKNOWN'},
+ @{root=$root;reported=200;chain=(,$direct);parents=@(100);expected='UNRELATED_PARENT'}
+)
+$ownerPolicyCases=0
+foreach($case in $ownerCases){
+ if([HongaiWindowsUia.Probe]::OwnerChainClass($case.root,$case.reported,[HongaiWindowsUia.Identity[]]$case.chain,[uint32[]]$case.parents) -cne $case.expected){throw 'PURE_OWNER_CHAIN_POLICY_FIXTURE_FAILED'}
+ $ownerPolicyCases++
+}
+if([HongaiWindowsUia.Probe]::SameIdentity($direct,(New-OwnerFixture 101 102))){throw 'PID_REUSE_IDENTITY_ACCEPTED'};$ownerPolicyCases++
+if(-not [HongaiWindowsUia.Probe]::SameIdentity($direct,(New-OwnerFixture 101 101 'SYNTHETIC_PACKAGE' 'e:\synthetic\claude.exe'))){throw 'EXACT_WINDOWS_IMAGE_CASE_FIXTURE_FAILED'};$ownerPolicyCases++
+foreach($depth in @(8,9)){
+ $chain=New-Object 'System.Collections.Generic.List[HongaiWindowsUia.Identity]'
+ $parents=New-Object 'System.Collections.Generic.List[uint32]'
+ for($index=$depth;$index -gt 0;$index--){$chain.Add((New-OwnerFixture (100+$index) (100+$index)));$parents.Add([uint32](99+$index))}
+ $expected=if($depth -eq 8){'VERIFIED_DESCENDANT'}else{'PARENT_CHAIN_UNKNOWN'}
+ if([HongaiWindowsUia.Probe]::OwnerChainClass($root,[uint32](100+$depth),$chain.ToArray(),$parents.ToArray()) -cne $expected){throw 'OWNER_CHAIN_DEPTH_BOUND_FIXTURE_FAILED'};$ownerPolicyCases++
+}
+# Actual kernel snapshot/held-handle test: only our own short-lived PS child.
+$child=New-Object Diagnostics.Process
+$ownChildCases=0
+try{
+ $child.StartInfo.FileName=Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+ $child.StartInfo.Arguments='-NoProfile -NonInteractive -EncodedCommand '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('[Threading.Thread]::Sleep(1800);exit 0'))
+ $child.StartInfo.UseShellExecute=$false;$child.StartInfo.CreateNoWindow=$true
+ $child.StartInfo.RedirectStandardOutput=$true;$child.StartInfo.RedirectStandardError=$true
+ $null=$child.Start()
+ $parent=[Diagnostics.Process]::GetCurrentProcess()
+ $childCreated=$child.StartTime.ToUniversalTime().ToFileTimeUtc();$parentCreated=$parent.StartTime.ToUniversalTime().ToFileTimeUtc()
+ if(-not [HongaiWindowsUia.Probe]::OwnChildParentFixture([uint32]$child.Id,$childCreated,[uint32]$parent.Id,$parentCreated)){throw 'OWN_CHILD_KERNEL_PARENT_FIXTURE_FAILED'};$ownChildCases++
+ if([HongaiWindowsUia.Probe]::OwnChildParentFixture([uint32]$child.Id,($childCreated+1),[uint32]$parent.Id,$parentCreated)){throw 'OWN_CHILD_CHANGED_TIME_ACCEPTED'};$ownChildCases++
+ if([HongaiWindowsUia.Probe]::OwnChildParentFixture([uint32]$child.Id,$childCreated,[uint32]$parent.Id,($parentCreated+1))){throw 'OWN_PARENT_CHANGED_TIME_ACCEPTED'};$ownChildCases++
+ if(-not $child.WaitForExit(8000)){throw 'OWN_CHILD_DID_NOT_EXIT'}
+ if([HongaiWindowsUia.Probe]::OwnChildParentFixture([uint32]$child.Id,$childCreated,[uint32]$parent.Id,$parentCreated)){throw 'OWN_EXITED_CHILD_ACCEPTED'};$ownChildCases++
+}finally{if($child.Id -and -not $child.HasExited){$child.Kill();$child.WaitForExit(3000)|Out-Null};$child.Dispose()}
 # Test actual fresh-file writer functions, exclusively under this task's TEMP.
 # No real APPDATA/Claude directory is inspected or changed.
 $tokens=$null;$parseErrors=$null
@@ -71,4 +124,4 @@ try{
  $created=Join-Path $fixtureRoot 'Claude';if([IO.Directory]::Exists($created)){[IO.Directory]::Delete($created,$false)}
  [IO.Directory]::Delete($fixtureRoot,$false)
 }
-[Console]::Out.WriteLine('{"schema":"hongai.windows-uia-compile-fixture.v1","status":"PASS","pureStructureCases":8,"ownedTempSettingsCases":3,"officialClientLaunched":false,"desktopInspected":false,"realProfileWritten":false}')
+[Console]::Out.WriteLine(('{"schema":"hongai.windows-uia-compile-fixture.v1","status":"PASS","pureStructureCases":8,"ownerPolicyCases":'+$ownerPolicyCases+',"ownChildKernelCases":'+$ownChildCases+',"ownedTempSettingsCases":3,"officialClientLaunched":false,"desktopInspected":false,"realProfileWritten":false}'))

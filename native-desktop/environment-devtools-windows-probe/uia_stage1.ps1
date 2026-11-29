@@ -4,7 +4,7 @@ param([Parameter(Mandatory=$true)][uint32]$OfficialPid,[Parameter(Mandatory=$tru
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 [Console]::OutputEncoding=New-Object Text.UTF8Encoding($false)
-$result=@{schema='hongai.windows-devtools-uia-structure.v1';source='OFFICIAL_OWNED_WINDOW_UIA';status='NOT_OBSERVED';code='NOT_STARTED';signatureVerified=$false;processIdentityVerified=$false;interactiveDesktopVerified=$false;initialWindowVerified=$false;keyboardEventsSent=$false;newOwnedWindowObserved=$false;devToolsStructureVerified=$false;consoleTabIdentified=$false;newOwnedWindowCount=0;scannedControlCount=0;metadataReadbackAccepted=$false;targetContextVerified=$false;rendererEvaluationAttempted=$false;nativeHardwareReadsCovered=$false;fullEnvironmentAccepted=$false;clipboardReadOrWritten=$false;pageBodyOrNetworkRead=$false}
+$result=@{schema='hongai.windows-devtools-uia-structure.v1';source='OFFICIAL_OWNED_WINDOW_UIA';status='NOT_OBSERVED';code='NOT_STARTED';signatureVerified=$false;processIdentityVerified=$false;interactiveDesktopVerified=$false;initialWindowVerified=$false;keyboardEventsSent=$false;newOwnedWindowObserved=$false;devToolsStructureVerified=$false;consoleTabIdentified=$false;newOwnedWindowCount=0;scannedControlCount=0;ownerDiagnostics=@{rootNodeCount=0;verifiedDescendantNodeCount=0;rejectedNodeCount=0;zeroPidNodeCount=0;verifiedDescendantProcessCount=0;firstRejectedOwnerClass='NONE'};metadataReadbackAccepted=$false;targetContextVerified=$false;rendererEvaluationAttempted=$false;nativeHardwareReadsCovered=$false;fullEnvironmentAccepted=$false;clipboardReadOrWritten=$false;pageBodyOrNetworkRead=$false}
 try {
  if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows'){throw 'FRESH_GITHUB_HOSTED_WINDOWS_REQUIRED'}
  $env:PSModulePath=(Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\Modules')+';'+(Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules')
@@ -20,17 +20,26 @@ using System.Text;
 using System.Threading;
 using System.Windows.Automation;
 namespace HongaiWindowsUia {
- public sealed class Identity { public uint Pid; public long Created; public string Image; public string Package; }
+ public sealed class Identity { public uint Pid; public long Created; public string Image; public string Package; public bool Running; }
  public sealed class Structure { public int Count; public int Matches; public bool Console; }
+ public sealed class HeldOwner { public IntPtr Handle; public Identity Fact; public uint Parent; public bool Verified; }
  public static class Probe {
   const uint QUERY=0x1000, WAIT=0x100000;
   public static IntPtr Held=IntPtr.Zero;
+  static readonly Dictionary<uint,HeldOwner> Descendants=new Dictionary<uint,HeldOwner>();
+  public static int ScannedControls=0,RootNodes=0,DescendantNodes=0,RejectedNodes=0,ZeroPidNodes=0;
+  public static string FirstRejectedOwnerClass="NONE";
+  public static int VerifiedDescendantProcesses {get{int count=0;foreach(var owner in Descendants.Values)if(owner.Verified)count++;return count;}}
   [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,uint pid);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
   [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle,uint ms);
   [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr handle,out long created,out long exited,out long kernel,out long user);
   [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr handle,uint flags,StringBuilder image,ref int len);
   [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern int GetPackageFullName(IntPtr handle,ref uint length,StringBuilder name);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags,uint pid);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,EntryPoint="Process32FirstW",SetLastError=true)] static extern bool Process32First(IntPtr snapshot,ref PROCESSENTRY32 row);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,EntryPoint="Process32NextW",SetLastError=true)] static extern bool Process32Next(IntPtr snapshot,ref PROCESSENTRY32 row);
+  [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct PROCESSENTRY32 {public uint size,usage,pid;public UIntPtr heap;public uint module,threads,parent;public int priority;public uint flags;[MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)]public string exe;}
   [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
   [DllImport("kernel32.dll")] static extern uint WTSGetActiveConsoleSessionId();
   [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint thread);
@@ -54,14 +63,79 @@ namespace HongaiWindowsUia {
    long c,e,k,u; if(!GetProcessTimes(h,out c,out e,out k,out u))throw new Exception("OFFICIAL_PROCESS_TIME_UNAVAILABLE");
    int n=32768; var image=new StringBuilder(n); if(!QueryFullProcessImageName(h,0,image,ref n))throw new Exception("OFFICIAL_PROCESS_IMAGE_UNAVAILABLE");
    uint m=1024;var package=new StringBuilder((int)m);if(GetPackageFullName(h,ref m,package)!=0)throw new Exception("OFFICIAL_PROCESS_PACKAGE_UNAVAILABLE");
-   return new Identity{Pid=pid,Created=c,Image=image.ToString(),Package=package.ToString()};
+   return new Identity{Pid=pid,Created=c,Image=image.ToString(),Package=package.ToString(),Running=true};
   }
+  public static bool SameIdentity(Identity expected,Identity actual){return expected!=null&&actual!=null&&expected.Running&&actual.Running&&expected.Pid==actual.Pid&&expected.Created==actual.Created&&expected.Package==actual.Package&&String.Equals(expected.Image,actual.Image,StringComparison.OrdinalIgnoreCase);}
   public static Identity Hold(uint pid) { Held=OpenProcess(QUERY|WAIT,false,pid);return Read(Held,pid); }
   public static void Verify(Identity expected) {
    var actual=Read(Held,expected.Pid);
-   if(actual.Created!=expected.Created || actual.Package!=expected.Package || !String.Equals(actual.Image,expected.Image,StringComparison.OrdinalIgnoreCase))throw new Exception("OFFICIAL_PROCESS_IDENTITY_CHANGED");
+   if(!SameIdentity(expected,actual))throw new Exception("OFFICIAL_PROCESS_IDENTITY_CHANGED");
   }
-  public static void Release(){if(Held!=IntPtr.Zero){CloseHandle(Held);Held=IntPtr.Zero;}}
+  public static void Release(){foreach(var owner in Descendants.Values)if(owner.Handle!=IntPtr.Zero)CloseHandle(owner.Handle);Descendants.Clear();if(Held!=IntPtr.Zero){CloseHandle(Held);Held=IntPtr.Zero;}}
+  static Dictionary<uint,uint> ParentSnapshot(){
+   IntPtr snapshot=CreateToolhelp32Snapshot(2,0);if(snapshot==new IntPtr(-1))throw new Exception("UIA_OWNER_PARENT_SNAPSHOT_UNAVAILABLE");
+   try{var result=new Dictionary<uint,uint>();var row=new PROCESSENTRY32();row.size=(uint)Marshal.SizeOf(typeof(PROCESSENTRY32));if(!Process32First(snapshot,ref row))throw new Exception("UIA_OWNER_PARENT_SNAPSHOT_UNAVAILABLE");
+    do{if(result.Count>=4096)throw new Exception("UIA_OWNER_PARENT_SNAPSHOT_LIMIT");result[row.pid]=row.parent;row.size=(uint)Marshal.SizeOf(typeof(PROCESSENTRY32));}while(Process32Next(snapshot,ref row));
+    if(Marshal.GetLastWin32Error()!=18)throw new Exception("UIA_OWNER_PARENT_SNAPSHOT_UNAVAILABLE");return result;
+   }finally{CloseHandle(snapshot);}
+  }
+  public static uint ParentOf(uint pid){uint parent;return ParentSnapshot().TryGetValue(pid,out parent)?parent:0;}
+  public static bool OwnChildParentFixture(uint child,long childCreated,uint parent,long parentCreated){
+   IntPtr childHandle=OpenProcess(QUERY|WAIT,false,child),parentHandle=OpenProcess(QUERY|WAIT,false,parent);
+   try{long c,e,k,u,p,pe,pk,pu;if(childHandle==IntPtr.Zero||parentHandle==IntPtr.Zero||WaitForSingleObject(childHandle,0)!=258||WaitForSingleObject(parentHandle,0)!=258)return false;
+    if(!GetProcessTimes(childHandle,out c,out e,out k,out u)||!GetProcessTimes(parentHandle,out p,out pe,out pk,out pu))return false;
+    return c==childCreated&&p==parentCreated&&p<=c&&ParentOf(child)==parent&&WaitForSingleObject(childHandle,0)==258&&WaitForSingleObject(parentHandle,0)==258;
+   }finally{if(childHandle!=IntPtr.Zero)CloseHandle(childHandle);if(parentHandle!=IntPtr.Zero)CloseHandle(parentHandle);}
+  }
+  public static string OwnerChainClass(Identity root,uint reported,Identity[] chain,uint[] parents){
+   if(root==null||!root.Running||root.Pid<=1||root.Created<=0||String.IsNullOrEmpty(root.Package)||String.IsNullOrEmpty(root.Image))return "ROOT_IDENTITY_UNKNOWN";
+   if(reported<=1)return "ZERO_PID";
+   if(chain==null||parents==null||chain.Length<1||chain.Length>8||parents.Length!=chain.Length)return "PARENT_CHAIN_UNKNOWN";
+   var seen=new HashSet<uint>();seen.Add(root.Pid);
+   for(int i=0;i<chain.Length;i++){
+    Identity child=chain[i],parent=i+1<chain.Length?chain[i+1]:root;
+    if(child==null||parent==null||!child.Running||!parent.Running||child.Created<=0||parent.Created<=0)return "IDENTITY_UNKNOWN";
+    if(child.Pid<=1)return "ZERO_PID";
+    if((i==0&&child.Pid!=reported)||!seen.Add(child.Pid)||parents[i]!=parent.Pid)return "UNRELATED_PARENT";
+    if(child.Package!=root.Package)return "OTHER_PACKAGE";
+    if(!String.Equals(child.Image,root.Image,StringComparison.OrdinalIgnoreCase))return "OTHER_IMAGE";
+    if(parent.Created>child.Created)return "PARENT_CREATED_AFTER_CHILD";
+   }return "VERIFIED_DESCENDANT";
+  }
+  static void RejectOwner(string classification){RejectedNodes++;if(classification=="ZERO_PID")ZeroPidNodes++;if(FirstRejectedOwnerClass=="NONE")FirstRejectedOwnerClass=classification;throw new Exception("UIA_DESCENDANT_OWNER_CHANGED");}
+  static void ObserveOwner(Identity root,int reported){
+   try{Verify(root);}catch{RejectOwner("ROOT_IDENTITY_UNKNOWN");}
+   if(reported==(int)root.Pid){RootNodes++;return;}
+   if(reported<=1){RejectOwner("ZERO_PID");return;}
+   uint cursor=(uint)reported;var chain=new List<Identity>();var parents=new List<uint>();var seen=new HashSet<uint>();Dictionary<uint,uint> snapshot=null;
+   try{
+    for(int depth=0;cursor!=root.Pid&&depth<8;depth++){
+     if(cursor<=1||!seen.Add(cursor)){RejectOwner("UNRELATED_PARENT");return;}
+     HeldOwner owner;
+     if(!Descendants.TryGetValue(cursor,out owner)){
+      if(Descendants.Count>=16){RejectOwner("OWNER_PROCESS_LIMIT");return;}
+      IntPtr handle=OpenProcess(QUERY|WAIT,false,cursor);Identity fact;
+      try{fact=Read(handle,cursor);}catch{if(handle!=IntPtr.Zero)CloseHandle(handle);RejectOwner("IDENTITY_UNKNOWN");return;}
+      if(fact.Package!=root.Package){CloseHandle(handle);RejectOwner("OTHER_PACKAGE");return;}
+      if(!String.Equals(fact.Image,root.Image,StringComparison.OrdinalIgnoreCase)){CloseHandle(handle);RejectOwner("OTHER_IMAGE");return;}
+      try{
+       if(snapshot==null)snapshot=ParentSnapshot();uint parent;
+       if(!snapshot.TryGetValue(cursor,out parent)){RejectOwner("PARENT_CHAIN_UNKNOWN");return;}
+       owner=new HeldOwner{Handle=handle,Fact=fact,Parent=parent,Verified=false};Descendants[cursor]=owner;
+      }catch{CloseHandle(handle);throw;}
+     }
+     Identity current=Read(owner.Handle,cursor);
+     if(!SameIdentity(owner.Fact,current)){RejectOwner("IDENTITY_CHANGED");return;}
+     chain.Add(current);parents.Add(owner.Parent);cursor=owner.Parent;
+    }
+    if(cursor!=root.Pid){RejectOwner("PARENT_CHAIN_UNKNOWN");return;}
+    string classification=OwnerChainClass(root,(uint)reported,chain.ToArray(),parents.ToArray());
+    if(classification!="VERIFIED_DESCENDANT"){RejectOwner(classification);return;}
+    Verify(root);foreach(var fact in chain){var owner=Descendants[fact.Pid];if(!SameIdentity(fact,Read(owner.Handle,fact.Pid))){RejectOwner("IDENTITY_CHANGED");return;}}
+    foreach(var fact in chain)Descendants[fact.Pid].Verified=true;
+    DescendantNodes++;
+   }catch(Exception error){if(error.Message=="UIA_DESCENDANT_OWNER_CHANGED")throw;RejectOwner("IDENTITY_UNKNOWN");}
+  }
   static bool DefaultDesktop(IntPtr desktop){uint needed;var text=new StringBuilder(256);return desktop!=IntPtr.Zero && GetUserObjectInformation(desktop,2,text,512,out needed)&&String.Equals(text.ToString(),"Default",StringComparison.OrdinalIgnoreCase);}
   public static bool InteractiveDesktop(uint pid) {
    var ours=Process.GetCurrentProcess();var official=Process.GetProcessById((int)pid);
@@ -95,8 +169,8 @@ namespace HongaiWindowsUia {
    Verify(identity);uint owner;GetWindowThreadProcessId(new IntPtr(handle),out owner);if(owner!=identity.Pid)throw new Exception("CANDIDATE_WINDOW_OWNER_CHANGED");
    var root=AutomationElement.FromHandle(new IntPtr(handle));if(root.Current.ProcessId!=(int)identity.Pid)throw new Exception("CANDIDATE_UIA_OWNER_CHANGED");
    var watch=Stopwatch.StartNew();var queue=new Queue<Node>();queue.Enqueue(new Node{Element=root,Depth=0,Group=0});var groups=new Dictionary<int,List<string>>();int groupNumber=0,count=0,customize=0;
-   while(queue.Count>0){if(watch.Elapsed.TotalSeconds>6 || ++count>512)throw new Exception("UIA_STRUCTURE_LIMIT");var row=queue.Dequeue();
-    var current=row.Element.Current;if(current.ProcessId!=(int)identity.Pid)throw new Exception("UIA_DESCENDANT_OWNER_CHANGED");
+   while(queue.Count>0){if(watch.Elapsed.TotalSeconds>6 || ++count>512)throw new Exception("UIA_STRUCTURE_LIMIT");var row=queue.Dequeue();ScannedControls++;
+    var current=row.Element.Current;ObserveOwner(identity,current.ProcessId);
     int group=row.Group;if(current.ControlType==ControlType.Tab){group=++groupNumber;groups[group]=new List<string>();}
     if(current.ControlType==ControlType.TabItem && group!=0){string label=current.Name;if(label=="Console"||label=="Elements"||label=="Sources"||label=="Network"||label=="Performance"||label=="Memory"||label=="Application"||label=="Security")groups[group].Add(label);}
     if(current.ControlType==ControlType.Button){string label=current.Name;if(label=="Customize and control DevTools")customize++;}
@@ -104,7 +178,10 @@ namespace HongaiWindowsUia {
     while(child!=null){if(++children>64 || queue.Count+count>=512 || watch.Elapsed.TotalSeconds>6)throw new Exception("UIA_STRUCTURE_LIMIT");queue.Enqueue(new Node{Element=child,Depth=row.Depth+1,Group=group});child=TreeWalker.ControlViewWalker.GetNextSibling(child);}
    }
    var labelGroups=new List<string[]>();foreach(var labels in groups.Values)labelGroups.Add(labels.ToArray());bool match=PanelsMatch(labelGroups.ToArray(),customize);
-   Verify(identity);return new Structure{Count=count,Matches=match?1:0,Console=match};
+   Verify(identity);uint finalOwner;GetWindowThreadProcessId(new IntPtr(handle),out finalOwner);
+   var finalRoot=AutomationElement.FromHandle(new IntPtr(handle));
+   if(finalOwner!=identity.Pid||finalRoot.Current.ProcessId!=(int)identity.Pid||!Automation.Compare(root,finalRoot))throw new Exception("CANDIDATE_WINDOW_OWNER_CHANGED");
+   return new Structure{Count=count,Matches=match?1:0,Console=match};
   }
  }
 }
@@ -139,7 +216,7 @@ namespace HongaiWindowsUia {
  }
  if($new.Count -lt 1 -or $new.Count -gt 2){throw 'BOUNDED_NEW_OWNED_DEVTOOLS_WINDOW_NOT_OBSERVED'}
  $result.newOwnedWindowObserved=$true;$result.newOwnedWindowCount=$new.Count;$matches=0
- foreach($handle in $new){$structure=[HongaiWindowsUia.Probe]::Inspect($identity,$handle);$result.scannedControlCount+=$structure.Count;$matches+=$structure.Matches}
+ foreach($handle in $new){$structure=[HongaiWindowsUia.Probe]::Inspect($identity,$handle);$matches+=$structure.Matches}
  if($matches -ne 1){throw 'UNIQUE_DEVTOOLS_CONTROL_STRUCTURE_NOT_OBSERVED'}
  $result.devToolsStructureVerified=$true;$result.consoleTabIdentified=$true;$result.status='OBSERVED';$result.code='DEVTOOLS_STRUCTURE_ONLY_OBSERVED'
 }catch{
@@ -147,6 +224,12 @@ namespace HongaiWindowsUia {
  $code='WINDOWS_UIA_STAGE1_UNAVAILABLE';$cause=$_.Exception
  for($i=0;$i -lt 10 -and $null -ne $cause;$i++){if($known -ccontains [string]$cause.Message){$code=[string]$cause.Message;break};$cause=$cause.InnerException}
  $result.code=$code
-}finally{try{[HongaiWindowsUia.Probe]::Release()}catch{}}
+}finally{
+ try{
+  $result.scannedControlCount=[HongaiWindowsUia.Probe]::ScannedControls
+  $result.ownerDiagnostics=@{rootNodeCount=[HongaiWindowsUia.Probe]::RootNodes;verifiedDescendantNodeCount=[HongaiWindowsUia.Probe]::DescendantNodes;rejectedNodeCount=[HongaiWindowsUia.Probe]::RejectedNodes;zeroPidNodeCount=[HongaiWindowsUia.Probe]::ZeroPidNodes;verifiedDescendantProcessCount=[HongaiWindowsUia.Probe]::VerifiedDescendantProcesses;firstRejectedOwnerClass=[HongaiWindowsUia.Probe]::FirstRejectedOwnerClass}
+ }catch{}
+ try{[HongaiWindowsUia.Probe]::Release()}catch{}
+}
 [Console]::Out.WriteLine(($result|ConvertTo-Json -Compress -Depth 4))
 if($result.status -cne 'OBSERVED'){exit 3}
